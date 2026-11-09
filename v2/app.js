@@ -2411,7 +2411,7 @@
 
   /* ---------- importing .ics ---------- */
 
-  var MAX_IMPORT_CHARS = 2 * 1024 * 1024;
+  var MAX_IMPORT_BYTES = IcsCalendarActions.MAX_ICS_BYTES;
 
   function setImportStatus(msg, isError) {
     var el = $('import-status');
@@ -2501,7 +2501,7 @@
     /* Every attempt replaces the previous notes, even one that fails early. */
     renderImportNotes([]);
     if (!text || !text.trim()) { setImportStatus('Nothing to import — the text was empty.', true); return; }
-    if (text.length > MAX_IMPORT_CHARS) { setImportStatus('That text is too large to import (over 2 MB).', true); return; }
+    if (IcsCalendarActions.utf8Length(text) > MAX_IMPORT_BYTES) { setImportStatus('That text is too large to import (over 2 MiB in UTF-8).', true); return; }
 
     var result;
     try {
@@ -2609,7 +2609,7 @@
   function readImportFile(file) {
     if (!file) return;
     var name = String(file.name || '');
-    if (file.size > MAX_IMPORT_CHARS) {
+    if (file.size > MAX_IMPORT_BYTES) {
       /* A file-level rejection must not leave the previous import's notes up. */
       renderImportNotes([]);
       setImportStatus('"' + name + '" is larger than 2 MB — refusing to parse it.', true);
@@ -2690,9 +2690,8 @@
    * because localStorage throws on some schemes (file:// in some browsers,
    * private mode, disabled storage) and a failure must never break the page. */
   var STORAGE_KEY = 'ics-gen-v2';
-  /* 4 adds opaque appId alongside each UID/options record; 3 adds calendarName/fileName,
-   * 2 wraps records as { options, uid }, and 1 was the flat options array. */
-  var STORAGE_VERSION = 4;
+  /* 5 adds monotonic action revision and bounded retry history; v1–v4 remain readable. */
+  var STORAGE_VERSION = 5;
   var MAX_RESTORED_EVENTS = MAX_EVENTS;
   /* Set when a restore leaves the stored payload unreadable or only partly
    * restored. While locked, saveEvents() writes nothing, so a metadata edit
@@ -2791,12 +2790,25 @@
     return out;
   }
 
+  function validSavedUid(uid, maximum) {
+    if (typeof uid !== 'string' || !uid.length || Array.from(uid).length > (maximum || 400) || /[\u0000-\u001f\u007f]/.test(uid)) return false;
+    for (var i = 0; i < uid.length; i++) {
+      var code = uid.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 >= uid.length || uid.charCodeAt(i + 1) < 0xdc00 || uid.charCodeAt(i + 1) > 0xdfff) return false;
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+    }
+    return true;
+  }
+
   function saveEvents() {
     if (storageLocked) return null;
     try {
       var appIds = actions.exportIdentities();
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         version: STORAGE_VERSION,
+        controlState: actions.exportControlState(),
         calendarName: cal.options.name || '',
         fileName: committedDownloadFilename,
         /* appId and effective UID are independent: repeated ICS UIDs remain
@@ -2804,7 +2816,7 @@
         events: cal.events.map(function (ev, index) {
           var options = serializeOptions(ev.options);
           delete options.uid;
-          return { options: options, uid: ev.uid, appId: appIds[index] };
+          return { options: options, uid: ev.uid, optionUid: Object.prototype.hasOwnProperty.call(ev.options, 'uid') ? ev.options.uid : null, appId: appIds[index] };
         })
       }));
       storageSupported = true;
@@ -2829,9 +2841,18 @@
   }
 
   function formatApprovalEvent(item) {
-    var when = item.allDay ? String(item.start || '') : String(item.start || '').replace('T', ' ').replace(/\.000Z$/, 'Z');
-    if (item.end) when += ' – ' + String(item.end).replace('T', ' ').replace(/\.000Z$/, 'Z');
-    if (item.timezone) when += ' (' + item.timezone + ')';
+    function zoned(instant, zone) {
+      var date = new Date(instant);
+      var parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+      }).formatToParts(date).reduce(function (out, part) { if (part.type !== 'literal') out[part.type] = part.value; return out; }, {});
+      return parts.year + '-' + parts.month + '-' + parts.day + ' ' + parts.hour + ':' + parts.minute;
+    }
+    var zone = item.timezone || 'UTC';
+    var when = item.allDay ? String(item.start || '') : zoned(item.start, zone);
+    if (item.end) when += ' – ' + (item.allDay ? String(item.end) : zoned(item.end, zone));
+    if (!item.allDay) when += ' (' + zone + ')';
     return String(item.title || 'Untitled event') + ' — ' + when;
   }
 
@@ -3031,7 +3052,7 @@
     /* Accept v1 flat records and v2/v3/v4 wrapped records. Missing names and
      * IDs use defaults/generated values; unknown versions remain untouched. */
     var legacy = data.version === 1;
-    if (!legacy && data.version !== 2 && data.version !== 3 && data.version !== STORAGE_VERSION) {
+    if (!legacy && data.version !== 2 && data.version !== 3 && data.version !== 4 && data.version !== STORAGE_VERSION) {
       return { restored: 0, saved: 0, failed: true, unreadable: true };
     }
     if (!Array.isArray(data.events)) {
@@ -3053,11 +3074,13 @@
       var options = legacy ? record : record.options;
       if (!options || typeof options !== 'object') { dropped = true; return; }
       var appId = null;
-      if (data.version === STORAGE_VERSION) {
+      if (data.version >= 4) {
         if (typeof record.appId === 'string' && /^evt_[A-Za-z0-9_-]{16,100}$/.test(record.appId) && !seenIdentities[record.appId]) {
           appId = record.appId;
         } else dropped = true; /* keep the event, regenerate its app ID, and preserve the restore lock */
       }
+      if (data.version === STORAGE_VERSION && (!Object.prototype.hasOwnProperty.call(record, 'optionUid') ||
+          (record.optionUid !== null && !validSavedUid(record.optionUid, 200)))) dropped = true;
       try {
         var ev = cal.addEvent(deserializeOptions(options));
         /* v1 records carry no uid, so the fresh one addEvent generated stands. */
@@ -3065,16 +3088,39 @@
         /* ev.uid is stored already escaped, so assigning the stored string
          * directly reproduces the identical UID line. A missing or invalid uid
          * keeps the freshly generated one instead of dropping the event. */
-        if (typeof uid === 'string' && uid.length > 0 && uid.length <= 200 &&
-            !/[\u0000-\u001F\u007F]/.test(uid)) {
+        if (legacy) {
+          /* v1 predates persisted UIDs; the generated UID is expected. */
+        } else if (validSavedUid(uid)) {
           ev.uid = uid;
-        }
+        } else dropped = true;
+        if (data.version === STORAGE_VERSION && typeof record.optionUid === 'string') ev.options.uid = record.optionUid;
         count++;
         if (appId) seenIdentities[appId] = true;
         restoredIdentities.push(appId);
       } catch (e) { dropped = true; /* an event that no longer validates is skipped */ }
     });
-    return { restored: count, saved: saved, failed: dropped, unreadable: false, identities: restoredIdentities };
+    var controlState = null, controlFailed = false;
+    if (data.version === STORAGE_VERSION) {
+      if (data.controlState && typeof data.controlState === 'object' && !Array.isArray(data.controlState)) controlState = data.controlState;
+      else { dropped = true; controlFailed = true; }
+    }
+    return { restored: count, saved: saved, failed: dropped, unreadable: false, identities: restoredIdentities, controlState: controlState, controlFailed: controlFailed };
+  }
+
+  function nextSessionRevision(base) {
+    base = Number.isSafeInteger(base) && base >= 0 ? base : 0;
+    var available = Number.MAX_SAFE_INTEGER - base;
+    if (available < 1) return null;
+    var range = Math.min(4503599627370496, available); /* 2^52 fresh possibilities while remaining a safe integer */
+    var entropy = 0;
+    try {
+      if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        var values = new Uint32Array(2);
+        window.crypto.getRandomValues(values);
+        entropy = (values[0] & 0x001fffff) * 0x100000000 + values[1];
+      } else entropy = Math.floor(Math.random() * range);
+    } catch (e) { entropy = Math.floor(Math.random() * range); }
+    return base + (entropy % range) + 1;
   }
 
   /* ---------- init ---------- */
@@ -3092,13 +3138,15 @@
   var savedTotal = 0;
   var restoreFailed = false;
   var restoreUnreadable = false;
-  var restoreResult = { restored: 0, saved: 0, failed: false, unreadable: false, identities: [] };
+  var restoreControlFailed = false;
+  var restoreResult = { restored: 0, saved: 0, failed: false, unreadable: false, identities: [], controlState: null, controlFailed: false };
   try {
     restoreResult = restoreEvents();
     restored = restoreResult.restored;
     savedTotal = restoreResult.saved;
     restoreFailed = restoreResult.failed;
     restoreUnreadable = restoreResult.unreadable;
+    restoreControlFailed = !!restoreResult.controlFailed;
   } catch (e) {
     /* No restore path may leave the page half-initialized: drop whatever was
      * loaded, lock storage and continue with an empty list. */
@@ -3108,8 +3156,10 @@
   }
   if (restoreFailed) storageLocked = true;
   committedDownloadFilename = $('download-filename').value;
+  var initialRevision = (savedTotal > 0 || restoreUnreadable || restoreFailed || storageSupported === false) ? nextSessionRevision(0) : 0;
   actions = IcsCalendarActions.create({
     calendar: cal,
+    revision: initialRevision,
     getSettings: getActionSettings,
     getRuntimeMetadata: getActionRuntimeMetadata,
     onCommit: handleActionCommit,
@@ -3129,15 +3179,31 @@
     return generatedId;
   });
   actions.importIdentities(identityIds);
+  if (restoreResult.controlState && !restoreFailed) {
+    try {
+      actions.importControlState(restoreResult.controlState, nextSessionRevision(restoreResult.controlState.revision));
+    } catch (e) {
+      restoreControlFailed = true;
+      restoreFailed = true;
+      storageLocked = true;
+    }
+  }
   unsubscribeActionMutations = actions.subscribeMutations(function (mutation) {
     if (pendingDestructiveApproval && mutation.revision !== pendingDestructiveApproval.request.revision) {
       settleApproval(pendingDestructiveApproval, false, 'The calendar changed while approval was pending. Review the new state before trying again.');
     }
     if (approvedUndoSnapshot && mutation.revision !== approvedUndoSnapshot.revision + 1) clearApprovedUndoSnapshot();
   });
-  render();
+  var initialSaveWarning = render();
+  if (initialSaveWarning && actions.getRevision() === 0 && !restoreFailed) {
+    /* Without a durable initial envelope, never expose revision 0: a reload
+     * could otherwise accept a stale first-write request as fresh. */
+    actions.importControlState(actions.exportControlState(), nextSessionRevision(0));
+  }
   if (restoreUnreadable) {
     setStatus('Saved events could not be restored — they were left untouched in storage.', true);
+  } else if (restoreControlFailed) {
+    setStatus('Saved retry-protection data could not be trusted — storage is locked and the saved payload was left untouched.', true);
   } else if (restored && savedTotal > restored) {
     setStatus('Restored ' + restored + ' of ' + savedTotal + ' saved events — the rest could not be restored.');
   } else if (restored) {

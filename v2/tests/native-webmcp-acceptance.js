@@ -123,7 +123,7 @@
   await verify('final visible and persisted state matches native tools', async function () {
     var info = await ok('get_calendar', {}), saved = JSON.parse(localStorage.getItem('ics-gen-v2'));
     assert(info.eventCount === 6 && document.getElementById('event-count').textContent === '6 events', 'UI count mismatch');
-    assert(saved.version === 4 && saved.events.length === 6 && saved.events.some(function (e) { return e.appId === movedId && e.uid === originalUid; }), 'Persisted state/identity mismatch');
+    assert(saved.version === 5 && saved.events.length === 6 && saved.events.some(function (e) { return e.appId === movedId && e.uid === originalUid; }), 'Persisted state/identity mismatch');
   });
   return { passed: reports.length, failed: 0, browser: navigator.userAgent, origin: location.origin, revision: rev,
     reports: reports, movedAppId: movedId, movedUid: originalUid, exportedCharacters: output.length,

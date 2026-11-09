@@ -55,7 +55,7 @@ test('the UI and shared service commit the same calendar, preserve drafts, and p
   assert.eq(first.app.document.getElementById('title').value, 'Unsubmitted form draft');
   var beforeReload = await list(first.app, first.connection);
   var saved = JSON.parse(storage.getItem('ics-gen-v2'));
-  assert.eq(saved.version, 4);
+  assert.eq(saved.version, 5);
   assert.eq(saved.events.length, 2);
   assert.eq(saved.events[0].appId, beforeReload[0].appId);
   assert.eq(saved.events[1].appId, beforeReload[1].appId);
@@ -230,8 +230,9 @@ test('storage failures are surfaced as action warnings and later commits recover
   var storage = AppHarness.makeStorage();
   storage.failWrites = true;
   var host = boot(storage);
+  var initialRevision = host.connection.actions.getRevision();
   var created = await tool(host.app, host.connection, 'create_events', {
-    revision: 0,
+    revision: initialRevision,
     idempotencyKey: 'integration-storage-1',
     events: [serviceEvent('Stored later')]
   });
@@ -241,7 +242,7 @@ test('storage failures are surfaced as action warnings and later commits recover
 
   storage.failWrites = false;
   var recovered = await tool(host.app, host.connection, 'update_event', {
-    revision: 1,
+    revision: created.revision,
     appId: created.created[0].appId,
     patch: { title: 'Saved again' }
   });
@@ -255,15 +256,16 @@ test('incomplete restores remain locked until an explicit UI list mutation, and 
   var raw = JSON.stringify({ version: 999, events: [] });
   var storage = AppHarness.makeStorage({ 'ics-gen-v2': raw });
   var locked = boot(storage);
+  var lockedRevision = locked.connection.actions.getRevision();
   var settings = await tool(locked.app, locked.connection, 'set_calendar_options', {
-    revision: 0, patch: { name: 'Not persisted over unknown data' }
+    revision: lockedRevision, patch: { name: 'Not persisted over unknown data' }
   });
   assert.eq(settings.ok, true);
   assert.ok(settings.warnings.some(function (warning) { return warning.indexOf('remains locked') !== -1; }));
   assert.eq(storage.getItem('ics-gen-v2'), raw);
   locked.app.document.getElementById('clear-btn').click();
-  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).version, 4);
-  assert.eq(locked.connection.actions.getRevision(), 2);
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).version, 5);
+  assert.eq(locked.connection.actions.getRevision(), lockedRevision + 2);
 
   var validStorage = AppHarness.makeStorage();
   var writer = boot(validStorage);
@@ -292,5 +294,123 @@ test('incomplete restores remain locked until an explicit UI list mutation, and 
   assert.eq(migratedEvents.length, 1);
   assert.eq(migratedEvents[0].uid, legacyUid);
   assert.match(migratedEvents[0].appId, /^evt_[A-Za-z0-9_-]+$/);
-  assert.eq(JSON.parse(legacyStorage.getItem('ics-gen-v2')).version, 4);
+  assert.eq(JSON.parse(legacyStorage.getItem('ics-gen-v2')).version, 5);
+});
+
+test('revision and create/import idempotency replay survive reload in the same saved envelope', async function () {
+  var storage = AppHarness.makeStorage();
+  var firstHost = boot(storage);
+  var createArgs = { revision: firstHost.connection.actions.getRevision(), idempotencyKey: 'reload-create-001', events: [serviceEvent('Once')] };
+  var created = await tool(firstHost.app, firstHost.connection, 'create_events', createArgs);
+  assert.eq(created.ok, true);
+  var importText = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:reload-import',
+    'DTSTART:20270413T100000Z', 'SUMMARY:Imported once', 'END:VEVENT', 'END:VCALENDAR', ''
+  ].join('\r\n');
+  var importArgs = { revision: created.revision, mode: 'append', idempotencyKey: 'reload-import-001', text: importText };
+  var imported = await tool(firstHost.app, firstHost.connection, 'import_ics', importArgs);
+  assert.eq(imported.ok, true);
+  var saved = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.eq(saved.version, 5);
+  assert.eq(saved.controlState.revision, imported.revision);
+  assert.eq(saved.controlState.entries.length, 2);
+  assert.eq(saved.events.length, 2);
+
+  var reloaded = boot(storage);
+  assert.ok(reloaded.connection.actions.getRevision() > saved.controlState.revision);
+  var createReplay = await tool(reloaded.app, reloaded.connection, 'create_events', createArgs);
+  var importReplay = await tool(reloaded.app, reloaded.connection, 'import_ics', importArgs);
+  assert.eq(createReplay.replayed, true);
+  assert.eq(importReplay.replayed, true);
+  assert.deep(JSON.parse(JSON.stringify(Object.assign({}, createReplay, { replayed: undefined }))), JSON.parse(JSON.stringify(created)));
+  assert.deep(JSON.parse(JSON.stringify(Object.assign({}, importReplay, { replayed: undefined }))), JSON.parse(JSON.stringify(imported)));
+  assert.eq((await list(reloaded.app, reloaded.connection)).length, 2);
+  var stale = await tool(reloaded.app, reloaded.connection, 'create_events', {
+    revision: saved.controlState.revision, idempotencyKey: 'reload-stale-001', events: [serviceEvent('Must not write')]
+  });
+  assert.eq(stale.ok, false);
+  assert.eq(stale.error.code, 'STALE_REVISION');
+  assert.eq((await list(reloaded.app, reloaded.connection)).length, 2);
+});
+
+test('malformed saved retry responses are rejected, lock storage, and remain untouched', async function () {
+  var storage = AppHarness.makeStorage();
+  var writer = boot(storage);
+  var created = await tool(writer.app, writer.connection, 'create_events', {
+    revision: writer.connection.actions.getRevision(), idempotencyKey: 'tamper-control-001', events: [serviceEvent('Safe event')]
+  });
+  assert.eq(created.ok, true);
+  var damaged = JSON.parse(storage.getItem('ics-gen-v2'));
+  damaged.controlState.entries[0].response.created[0].title = '<script> forged';
+  var raw = JSON.stringify(damaged);
+  storage.setItem('ics-gen-v2', raw);
+  var restored = boot(storage);
+  assert.eq((await list(restored.app, restored.connection)).length, 1);
+  assert.eq(restored.connection.host.getRuntimeMetadata().storage.locked, true);
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+  var rejected = await tool(restored.app, restored.connection, 'create_events', {
+    revision: created.revision, idempotencyKey: 'tamper-control-001', events: [serviceEvent('Safe event')]
+  });
+  assert.eq(rejected.ok, false);
+  assert.eq(rejected.error.code, 'STALE_REVISION');
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+});
+
+test('missing and corrupt non-v1 UIDs lock storage and preserve the saved payload', async function () {
+  var badUids = ['bad\nuid', null];
+  for (var i = 0; i < badUids.length; i++) {
+    var storage = AppHarness.makeStorage();
+    var writer = boot(storage);
+    submitTitle(writer.app, 'UID restore');
+    var payload = JSON.parse(storage.getItem('ics-gen-v2'));
+    payload.version = 4;
+    delete payload.controlState;
+    if (badUids[i] === null) delete payload.events[0].uid;
+    else payload.events[0].uid = badUids[i];
+    var raw = JSON.stringify(payload);
+    storage.setItem('ics-gen-v2', raw);
+    var restored = boot(storage);
+    assert.eq(restored.connection.host.getRuntimeMetadata().storage.locked, true);
+    assert.eq(storage.getItem('ics-gen-v2'), raw);
+    assert.eq((await list(restored.app, restored.connection)).length, 1);
+    assert.match(restored.app.document.getElementById('preview').textContent, /UID:/);
+  }
+});
+
+test('an unpersisted action cannot be retried against the old saved revision after reload', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  var initial = await tool(host.app, host.connection, 'create_events', {
+    revision: host.connection.actions.getRevision(), idempotencyKey: 'saved-before-failure', events: [serviceEvent('Durable')]
+  });
+  var committedRevision = initial.revision;
+  storage.failWrites = true;
+  var blocked = await tool(host.app, host.connection, 'create_events', {
+    revision: committedRevision, idempotencyKey: 'blocked-after-save', events: [serviceEvent('Not durable')]
+  });
+  assert.eq(blocked.ok, true);
+  assert.ok(blocked.warnings.some(function (warning) { return warning.indexOf('blocks saving') !== -1; }));
+  storage.failWrites = false;
+  var reloaded = boot(storage);
+  var retry = await tool(reloaded.app, reloaded.connection, 'create_events', {
+    revision: committedRevision, idempotencyKey: 'blocked-after-save', events: [serviceEvent('Not durable')]
+  });
+  assert.eq(retry.ok, false);
+  assert.eq(retry.error.code, 'STALE_REVISION');
+  assert.eq((await list(reloaded.app, reloaded.connection)).length, 1);
+});
+
+test('pasted multibyte ICS over 2 MiB UTF-8 is rejected before changing calendar state', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  var revision = host.connection.actions.getRevision();
+  var before = storage.getItem('ics-gen-v2');
+  var oversized = 'é'.repeat(1024 * 1024 + 1);
+  assert.ok(oversized.length < 2 * 1024 * 1024);
+  host.app.document.getElementById('import-text').value = oversized;
+  host.app.document.getElementById('import-text-btn').click();
+  assert.includes(host.app.document.getElementById('import-status').textContent, '2 MiB in UTF-8');
+  assert.eq(host.connection.actions.getRevision(), revision);
+  assert.eq((await list(host.app, host.connection)).length, 0);
+  assert.eq(storage.getItem('ics-gen-v2'), before);
 });

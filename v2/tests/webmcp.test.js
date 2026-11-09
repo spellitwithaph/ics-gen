@@ -55,6 +55,7 @@ test('imperative adapter registers exactly nine strict tools with conservative a
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.confirmed, undefined);
   var importSchema = toolDefinition(context, 'import_ics').inputSchema;
   assert.includes(JSON.stringify(importSchema.allOf), 'idempotencyKey');
+  assert.includes(importSchema.properties.text.description, '2 MiB of UTF-8 bytes');
   assert.includes(host.app.document.getElementById('agent-tools-status').textContent, '9 tools');
 });
 
@@ -145,6 +146,44 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   assert.eq(context.tools.size, 9);
 });
 
+test('supplementary Unicode schema length matches action validation', async function () {
+  var context = AppHarness.createModelContext();
+  var host = boot(context);
+  await enable(host);
+  assert.eq(toolDefinition(context, 'create_events').inputSchema.properties.events.items.properties.title.maxLength, 300);
+  var title = '😀'.repeat(200);
+  var created = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
+    revision: host.connection.actions.getRevision(), idempotencyKey: 'webmcp-emoji-title-01',
+    events: [{ title: title, allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(created.ok, true);
+  assert.eq(Array.from(created.created[0].title).length, 200);
+  var tooLong = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
+    revision: created.revision, idempotencyKey: 'webmcp-emoji-title-02',
+    events: [{ title: '😀'.repeat(301), allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(tooLong.ok, false);
+  assert.eq(tooLong.error.code, 'LIMIT_EXCEEDED');
+});
+
+test('registration discovery resolving after disable cannot publish stale tool state', async function () {
+  var context = AppHarness.createModelContext();
+  var resolveDiscovery, discoveryStarted = false;
+  context.getTools = function () {
+    discoveryStarted = true;
+    return new Promise(function (resolve) { resolveDiscovery = resolve; });
+  };
+  var host = boot(context);
+  var activation = host.app.adapter.setEnabled(true);
+  for (var i = 0; i < 20 && !discoveryStarted; i++) await shortWait();
+  assert.eq(discoveryStarted, true);
+  await host.app.adapter.setEnabled(false);
+  resolveDiscovery(Array.from(context.tools.values()).map(function (tool) { return { name: tool.name }; }));
+  assert.eq(await activation, false);
+  assert.eq(context.tools.size, 0);
+  assert.eq(host.app.document.getElementById('agent-tools-enabled').checked, false);
+});
+
 test('removal confirmation shows exact titles/times, rejects synthetic clicks, cancels, and recovers by Undo', async function () {
   var context = AppHarness.createModelContext();
   var host = boot(context);
@@ -160,7 +199,8 @@ test('removal confirmation shows exact titles/times, rejects synthetic clicks, c
   await waitForDialog(host.app);
   var previewText = host.app.document.getElementById('agent-confirmation-current-events').textContent;
   assert.includes(previewText, 'Quarterly planning');
-  assert.includes(previewText, '14:00');
+  assert.includes(previewText, '09:00');
+  assert.includes(previewText, '(America/New_York)');
   assert.eq(host.app.document.getElementById('title').value, 'Unsubmitted form draft');
   host.app.document.getElementById('agent-confirmation-approve').dispatchEvent(new AppHarness.FakeEvent('click', { isTrusted: false, bubbles: true }));
   assert.eq(host.app.document.getElementById('agent-confirmation').hidden, false);

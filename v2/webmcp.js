@@ -124,7 +124,8 @@
       import_ics: object({
         revision: { type: 'integer', minimum: 0 },
         mode: { type: 'string', enum: ['preview', 'append', 'replace'] },
-        text: string(2097152), idempotencyKey: idempotencyKey
+        /* JSON Schema maxLength counts Unicode code points; runtime enforces the shared 2 MiB UTF-8 byte limit. */
+        text: string(2097152, { description: 'Runtime limit: 2 MiB of UTF-8 bytes; schema maxLength is Unicode code points.' }), idempotencyKey: idempotencyKey
       }, ['mode', 'text']),
       export_ics: object({ revision: { type: 'integer', minimum: 0 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 65536 } }, ['revision']),
       set_calendar_options: object({
