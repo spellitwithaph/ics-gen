@@ -184,8 +184,9 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   JavaScript syntax checks and `git diff --check` passed. The parent-run native
   Chrome 153 acceptance evidence was not rerun by this fixer. No stable-v1
   source changed; no push, merge, or native session manipulation occurred.
-- The independent round-2 review and `v2/WEBMCP.md` guide remain for the parent;
-  milestone 5 is therefore still pending.
+- At this first fixer checkpoint the independent review and `v2/WEBMCP.md`
+  guide were still pending. The guide was added in `67be5c2` and revised for the
+  page-session contract below; final independent/native gates remain with parent.
 
 ### Follow-up persistence regressions (2026-11-09)
 
@@ -231,4 +232,29 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - Final persistence warnings are retained in create/import replays. Also fixed
   validation of an imported all-day event's implicit next-day end during replay.
 - **186 passed, 0 failed** after added integrity/replay regression coverage.
-  See `v2/WEBMCP-REVIEW.md` for details; final targeted review and guide pending.
+  See `v2/WEBMCP-REVIEW.md` for details. The guide was added in `67be5c2`; final
+  targeted review and native acceptance remain parent gates.
+
+### Round-3 numeric revision collision fix
+
+- Parent reproduced that bounded numeric revision steps alone still permit a
+  stale native write after undurable updates (durable 1, live 1→2→3, reload to
+  revision 2). Added a fresh crypto-backed per-document WebMCP `sessionId`,
+  returned by `get_calendar`, required for native mutations and chunked exports,
+  optional-but-checked on reads, stripped at the adapter boundary, and never
+  persisted. No Math.random fallback: if Web Crypto is unavailable, native
+  writes fail closed while human UI remains available.
+- Stale-session create/imports run through private replay-only context: only an
+  exact retained commit can replay; otherwise `STALE_REVISION`. Other stale
+  session writes/exports return `STALE_SESSION`. No adapter auto-injection.
+- Tests cover the exact revision collision with two unsaved updates and forced
+  step one; all mutation/export categories with matching numeric revision; old
+  committed create/import replay; uncached repeated keys; missing/malformed
+  tokens; token lifecycle, `getRandomValues` fallback, and crypto failure; and
+  core replay-only safeguards.
+  Native acceptance wire calls were updated to include the namespace and cover a
+  stale-session write, but native browser tests were not run.
+- Verification: `node v2/tests/run.js` — **192 passed, 0 failed**; syntax checks
+  and `git diff --check` passed. Session scoping, not a large numeric epoch jump,
+  is the native cross-document stale-write boundary. The independent round-3
+  review and native rerun remain pending; no browser session was used here.

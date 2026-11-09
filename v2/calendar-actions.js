@@ -24,6 +24,10 @@
  *   and revision, and resolve to true only after approval. No agent-supplied
  *   `confirmed` boolean is accepted. The callback is required for removal and
  *   replace imports; without it those actions fail closed.
+ * - The private WebMCP transport may pass `context.replayOnly` for a request
+ *   from an old page namespace. Create/import handlers may then return only a
+ *   retained idempotent replay; otherwise they fail with STALE_REVISION. This
+ *   context is not an agent argument or a public write capability.
  * - For synchronous trusted UI mutations, use `actions.runHostMutation(kind,
  *   mutate[, {force:true}])`; it applies one revision/identity commit, checks the
  *   cap, and rolls back on failure. For changes outside a callback call
@@ -896,11 +900,14 @@
       });
       return { ok: true, revision: response.revision, mode: mode, imported: response.imported, replaced: response.replaced, events: events, warnings: warnings };
     }
-    function idempotentLookup(op, key, payload) {
+    function idempotentLookup(op, key, payload, replayOnly) {
       var serialized = canonicalJson(payload);
       var old = idempotency.find(function (x) { return x.op === op && x.key === key; });
       if (!old) return null;
-      if (canonicalJson(JSON.parse(old.payload)) !== serialized) error('IDEMPOTENCY_CONFLICT', 'This idempotencyKey was already used with different input.');
+      if (canonicalJson(JSON.parse(old.payload)) !== serialized) {
+        if (replayOnly) error('STALE_REVISION', 'This old page-session request does not match a retained committed operation.');
+        error('IDEMPOTENCY_CONFLICT', 'This idempotencyKey was already used with different input.');
+      }
       var replay = sanitizeReplay(old.op, old.payload, old.response, old.key, revision);
       replay.replayed = true;
       return replay;
@@ -973,8 +980,9 @@
     handlers.create_events = async function (args, context) {
       record(args, 'args', ['revision', 'idempotencyKey', 'events'], ['revision', 'idempotencyKey', 'events']);
       validateIdempotencyKey(args.idempotencyKey);
-      var replay = idempotentLookup('create_events', args.idempotencyKey, args);
+      var replay = idempotentLookup('create_events', args.idempotencyKey, args, !!(context && context.replayOnly));
       if (replay) return replay;
+      if (context && context.replayOnly === true) error('STALE_REVISION', 'This page-session request was not retained as a committed retry; read the calendar in the current session before trying again.');
       checkRevision(args, true); checkSignal(context); checkCalendarSize();
       var specs = boundedArray(args.events, 'events', MAX_EVENTS, 1);
       if (calendar.events.length + specs.length > MAX_EVENTS) error('EVENT_LIMIT', 'Creating these events would exceed the ' + MAX_EVENTS + ' event limit.', { current: calendar.events.length, requested: specs.length });
@@ -1055,8 +1063,9 @@
       } else {
         if (!hasOwn(args, 'revision') || !hasOwn(args, 'idempotencyKey')) error('INVALID_INPUT', 'revision and idempotencyKey are required for import mutations.');
         validateIdempotencyKey(args.idempotencyKey);
-        var prior = idempotentLookup('import_ics:' + args.mode, args.idempotencyKey, args);
+        var prior = idempotentLookup('import_ics:' + args.mode, args.idempotencyKey, args, !!(context && context.replayOnly));
         if (prior) return prior;
+        if (context && context.replayOnly === true) error('STALE_REVISION', 'This page-session request was not retained as a committed retry; read the calendar in the current session before trying again.');
         checkRevision(args, true); checkSignal(context); checkCalendarSize();
       }
       var parsed;

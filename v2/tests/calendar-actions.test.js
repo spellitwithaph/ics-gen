@@ -121,6 +121,32 @@ test('retry matching ignores JSON object key order, including restored payloads'
   errorCode(await restored.service.create_events(changed), 'IDEMPOTENCY_CONFLICT');
 });
 
+test('replay-only create/import contexts replay retained commits but reject uncached writes at the current revision', async function () {
+  var h = harness();
+  var createArgs = addArgs(0, [event('Committed once')], 'replay-only-create-001');
+  var created = await h.service.create_events(createArgs);
+  var createReplay = await h.service.create_events(createArgs, { replayOnly: true });
+  assert.eq(createReplay.ok, true);
+  assert.eq(createReplay.replayed, true);
+  errorCode(await h.service.create_events(addArgs(0, [event('Changed replay')], 'replay-only-create-001'), { replayOnly: true }), 'STALE_REVISION');
+  var uncachedCreate = await h.service.create_events(addArgs(h.service.getRevision(), [event('Never commit')], 'replay-only-create-002'), { replayOnly: true });
+  errorCode(uncachedCreate, 'STALE_REVISION');
+  assert.eq(h.calendar.events.length, 1);
+
+  var text = makeIcs([{ title: 'Imported once', start: new Date('2026-05-14T10:00:00Z'), end: new Date('2026-05-14T10:30:00Z') }]);
+  var importArgs = { revision: created.revision, mode: 'append', idempotencyKey: 'replay-only-import-01', text: text };
+  var imported = await h.service.import_ics(importArgs);
+  var importReplay = await h.service.import_ics(importArgs, { replayOnly: true });
+  assert.eq(importReplay.ok, true);
+  assert.eq(importReplay.replayed, true);
+  var changedText = text.replace('Imported once', 'Changed replay');
+  errorCode(await h.service.import_ics({ revision: created.revision, mode: 'append', idempotencyKey: 'replay-only-import-01', text: changedText }, { replayOnly: true }), 'STALE_REVISION');
+  var uncachedImport = await h.service.import_ics({ revision: h.service.getRevision(), mode: 'append', idempotencyKey: 'replay-only-import-02', text: text }, { replayOnly: true });
+  errorCode(uncachedImport, 'STALE_REVISION');
+  assert.eq(h.calendar.events.length, 2);
+  assert.eq(h.service.getRevision(), imported.revision);
+});
+
 test('rejects stale revisions on writes without touching the calendar', async function () {
   var h = harness();
   await h.service.create_events(addArgs(0, [event('A')]));

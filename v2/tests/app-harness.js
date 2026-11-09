@@ -4,6 +4,7 @@
 var fs = require('fs');
 var path = require('path');
 var vm = require('vm');
+var nodeWebCrypto = require('crypto').webcrypto;
 var icsSource = fs.readFileSync(path.join(__dirname, '..', 'ics.js'), 'utf8');
 var parserSource = fs.readFileSync(path.join(__dirname, '..', 'ics-parse.js'), 'utf8');
 var actionsSource = fs.readFileSync(path.join(__dirname, '..', 'calendar-actions.js'), 'utf8');
@@ -325,7 +326,8 @@ function createModelContext(options) {
   return context;
 }
 
-function createApp(storage, adapter, modelContext) {
+function createApp(storage, adapter, modelContext, harnessOptions) {
+  harnessOptions = harnessOptions || {};
   var document = new FakeDocument();
   parseHtml(document, htmlSource);
   var timers = Object.create(null), timerSeq = 0;
@@ -345,6 +347,7 @@ function createApp(storage, adapter, modelContext) {
       return !event.defaultPrevented;
     }
   };
+  if (harnessOptions.crypto !== false) window.crypto = harnessOptions.crypto || nodeWebCrypto;
   document.defaultView = window;
   var context = {
     window: window, document: document,

@@ -64,14 +64,14 @@ Showing 1 of 107 activities (limited to 1)
 9. **Unicode/schema:** runtime string bounds count Unicode code points after rejecting lone surrogates and disallowed controls; schema limits already use the same unit. 200 supplementary-plane title characters pass and 301 fail.
 
 - Approval previews now format timed instants in their selected IANA zone with an explicit zone label; all-day dates stay unchanged.
-- **Verification by the first fixer pass:** `node v2/tests/run.js` — **176 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. The supplied native Chrome 153 run remains parent-run evidence; no native browser session was run or altered in that pass.
+- **Verification by the first fixer pass:** `node v2/tests/run.js` — **176 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. The supplied native Chrome 153 run remains parent-run evidence; no native browser session was run or altered in that pass. The independent review and guide were pending then; the guide was added in `67be5c2` and updated for round 3.
 
 ## Round-2 regression fixes (2026-11-09)
 
 1. **Committed service settings:** v5 now saves exact `{name, desc, filename, includeVtimezone}` alongside events and control state in the same envelope, while mirroring the legacy name/filename fields. Restore validates exact setting fields, Unicode code-point maxima (200/1000/100), controls, and alias consistency before trusting the envelope. The v2 UI maxlengths now match the service bounds, and restore preserves exact values without whitespace normalization; the separate VTIMEZONE key remains a v1–v4 compatibility path/preference mirror. Only absent/null and empty optional name/description fingerprint values canonicalize together; actual whitespace or nonempty changes remain distinct. Tests cover max-length Unicode settings, multiline descriptions, leading/trailing whitespace, name-only patches, invalid-setting lock/payload preservation, and VTIMEZONE preference-write failure while event data restores.
 2. **Bounded reload revisions:** trusted persisted revisions advance monotonically by a secure random step no greater than 65,536, preventing the prior 2^52-per-reload exhaustion. Missing/invalid/undurable envelopes bootstrap with a fresh 52-bit epoch; malformed empty v5 data therefore cannot expose revision zero, and exhausted revisions lock safely. A 100-reload test verifies monotonicity, the step bound, no lock/exhaustion, and retry replay; malformed and exhausted empty-envelope tests verify revision-zero rejection.
 
-- **Verification by the follow-up fixer:** `node v2/tests/run.js` — **182 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. No native browser test was run. Independent round-2 review and the WebMCP guide were pending at this checkpoint.
+- **Verification by the follow-up fixer:** `node v2/tests/run.js` — **182 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. No native browser test was run. The independent round-2 review and guide were pending at that checkpoint; round 2/guide were completed later.
 
 ## Independent round-2 review and resolutions
 
@@ -95,4 +95,37 @@ It also found that replay warnings omitted final host persistence warnings.
   native HTML maxlength uses UTF-16 units; API/runtime bounds use Unicode code
   points. Valid API settings still persist and display without truncation.
 - Parent verification: **186 passed, 0 failed**, with `git diff --check` clean.
-  A final targeted reviewer check and the guide remain pending.
+  A final targeted reviewer check and the guide remained pending at that checkpoint.
+
+## Round-3 numeric revision collision and resolution (2026-11-09)
+
+The reviewer reproduced a real ambiguity that bounded monotonic numeric revisions
+alone cannot prevent: with durable revision 1, two updates can advance the live
+page 1→2→3 while writes are blocked; after reload, the restored revision 1 plus
+a one-step session increment can again be 2, allowing the old second update to
+pass a numeric-only check.
+
+- `webmcp.js` now creates a fresh crypto-backed `sessionId` for each adapter
+  connection/document (`crypto.randomUUID()` or 128 random bits from
+  `getRandomValues`). The token is not stored and is a namespace, not permission. `get_calendar` returns
+  it. The schema/runtime require it for native mutations and export chunks;
+  reads may omit it but stale supplied tokens are rejected. The adapter checks
+  and strips the token before calling the private numeric-revision action service.
+- Old-session create/import requests use a private `context.replayOnly` path:
+  only an exact retained idempotency entry can return a replay; a missing,
+  uncommitted, or evicted request returns `STALE_REVISION` before it can mutate
+  or open approval. Other old-session mutations/exports fail `STALE_SESSION`.
+  Missing/malformed tokens fail closed; if crypto is unavailable native writes
+  are disabled while human UI mutations remain available. No current token is
+  injected into client arguments.
+- Added tests for the forced numeric collision after two undurable updates,
+  mismatched current-number requests across all mutation/export classes, cached
+  create/import replay after reload, repeated uncached keys, missing/malformed
+  tokens, per-document token lifecycle, secure `getRandomValues` fallback, and
+  crypto-unavailable UI behavior.
+  Core action tests verify replay-only cannot commit an uncached create/import.
+  The fake modelContext does not add tokens. The native acceptance expression now
+  tags wire calls and checks a stale-session update, but was **not run** here.
+- `node v2/tests/run.js` — **192 passed, 0 failed**; syntax checks and
+  `git diff --check` passed. Numeric revision epochs alone are not a cross-session
+  guard; the native adapter namespace supplies that boundary.

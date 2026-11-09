@@ -1,7 +1,10 @@
 /*
  * Small imperative WebMCP adapter for the v2 calendar action service.
  * Loads after calendar-actions.js and before app.js. The service and calendar
- * are passed through the private app seam; neither is copied to window.
+ * are passed through the private app seam; neither is copied to window. Each
+ * connect owns a fresh crypto-backed page-session namespace; it is never
+ * persisted. Native requests must match it, except stale create/import requests
+ * are routed to the action service in replay-only context.
  */
 (function (root) {
   'use strict';
@@ -110,26 +113,28 @@
     var patchSchema = object(patchProperties);
     patchSchema.minProperties = 1;
     var idempotencyKey = string(128, { minLength: 8, pattern: '^[A-Za-z0-9._:-]{8,128}$' });
+    var sessionId = string(36, { minLength: 36, pattern: '^doc_[0-9a-f]{32}$', description: 'Page-session namespace returned by get_calendar; re-read get_calendar after reload or reconnect.' });
+    var revision = { type: 'integer', minimum: 0 };
     var schemas = {
-      get_calendar: object({ revision: { type: 'integer', minimum: 0 } }),
-      list_events: object({ revision: { type: 'integer', minimum: 0 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } }),
-      get_event: object({ revision: { type: 'integer', minimum: 0 }, appId: id }, ['appId']),
+      get_calendar: object({ revision: revision, sessionId: sessionId }),
+      list_events: object({ revision: revision, sessionId: sessionId, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } }),
+      get_event: object({ revision: revision, sessionId: sessionId, appId: id }, ['appId']),
       create_events: object({
-        revision: { type: 'integer', minimum: 0 },
+        revision: revision, sessionId: sessionId,
         idempotencyKey: idempotencyKey,
         events: { type: 'array', minItems: 1, maxItems: 200, items: eventSchema }
-      }, ['revision', 'idempotencyKey', 'events']),
-      update_event: object({ revision: { type: 'integer', minimum: 0 }, appId: id, patch: patchSchema }, ['revision', 'appId', 'patch']),
-      remove_events: object({ revision: { type: 'integer', minimum: 0 }, appIds: { type: 'array', minItems: 1, maxItems: 200, items: id } }, ['revision', 'appIds']),
+      }, ['revision', 'sessionId', 'idempotencyKey', 'events']),
+      update_event: object({ revision: revision, sessionId: sessionId, appId: id, patch: patchSchema }, ['revision', 'sessionId', 'appId', 'patch']),
+      remove_events: object({ revision: revision, sessionId: sessionId, appIds: { type: 'array', minItems: 1, maxItems: 200, items: id } }, ['revision', 'sessionId', 'appIds']),
       import_ics: object({
-        revision: { type: 'integer', minimum: 0 },
+        revision: revision, sessionId: sessionId,
         mode: { type: 'string', enum: ['preview', 'append', 'replace'] },
         /* JSON Schema maxLength counts Unicode code points; runtime enforces the shared 2 MiB UTF-8 byte limit. */
         text: string(2097152, { description: 'Runtime limit: 2 MiB of UTF-8 bytes; schema maxLength is Unicode code points.' }), idempotencyKey: idempotencyKey
       }, ['mode', 'text']),
-      export_ics: object({ revision: { type: 'integer', minimum: 0 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 65536 } }, ['revision']),
+      export_ics: object({ revision: revision, sessionId: sessionId, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 65536 } }, ['revision', 'sessionId']),
       set_calendar_options: object({
-        revision: { type: 'integer', minimum: 0 },
+        revision: revision, sessionId: sessionId,
         patch: (function () {
           var patch = object({
             name: nullable(string(200)), desc: nullable(string(1000)),
@@ -138,11 +143,11 @@
           patch.minProperties = 1;
           return patch;
         })()
-      }, ['revision', 'patch'])
+      }, ['revision', 'sessionId', 'patch'])
     };
     schemas.import_ics.allOf = [{
       if: { properties: { mode: { enum: ['append', 'replace'] } }, required: ['mode'] },
-      then: { required: ['revision', 'idempotencyKey'] }
+      then: { required: ['revision', 'sessionId', 'idempotencyKey'] }
     }];
     return names.map(function (name) {
       return {
@@ -158,15 +163,15 @@
     });
   }
   var descriptions = {
-    get_calendar: 'Read calendar settings, revision, limits, and host runtime metadata.',
+    get_calendar: 'Read calendar settings, revision, page-session namespace, limits, and host runtime metadata.',
     list_events: 'List concise event summaries by opaque app ID; use get_event for full details.',
     get_event: 'Read one event with full details using its opaque app ID.',
-    create_events: 'Create one or more validated events at the supplied calendar revision.',
-    update_event: 'Patch one event by opaque app ID at the supplied calendar revision.',
-    remove_events: 'Remove selected events after the user reviews and approves the exact list.',
-    import_ics: 'Preview or import bounded ICS text; replacement requires user review.',
-    export_ics: 'Read generated ICS text, optionally in bounded chunks at one revision.',
-    set_calendar_options: 'Update calendar name, description, VTIMEZONE, or export filename.'
+    create_events: 'Create events at the supplied revision and page session. A prior-session request may only replay a retained commit.',
+    update_event: 'Patch one event by opaque app ID at the supplied revision and page session.',
+    remove_events: 'Remove selected events in the current page session after trusted user review.',
+    import_ics: 'Preview or import bounded ICS text; writes require the page session and replacement requires user review.',
+    export_ics: 'Read generated ICS text in bounded chunks at one revision and page session.',
+    set_calendar_options: 'Update calendar options at the supplied revision and page session.'
   };
 
   function definitions() {
@@ -208,12 +213,65 @@
       status('Agent tool failed: ' + name + ' (' + String(code).slice(0, 60) + ').', true);
     }
   }
+  var SESSION_ID_PATTERN = /^doc_[0-9a-f]{32}$/;
+  function createSessionId() {
+    var crypto = root.crypto, hex = '';
+    if (!crypto) return null;
+    try {
+      if (typeof crypto.randomUUID === 'function') {
+        hex = crypto.randomUUID().replace(/-/g, '').toLowerCase();
+        if (/^[0-9a-f]{32}$/.test(hex)) return 'doc_' + hex;
+      }
+    } catch (e) { /* Try the other cryptographic source, never Math.random. */ }
+    try {
+      if (typeof crypto.getRandomValues !== 'function') return null;
+      hex = '';
+      var bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      for (var i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+      return /^[0-9a-f]{32}$/.test(hex) ? 'doc_' + hex : null;
+    } catch (e) { return null; }
+  }
+  function requiresSession(name, args) {
+    return name === 'create_events' || name === 'update_event' || name === 'remove_events' || name === 'set_calendar_options' || name === 'export_ics' ||
+      (name === 'import_ics' && (!args || args.mode !== 'preview'));
+  }
+  function staleReplayOperation(name, args) {
+    return name === 'create_events' || (name === 'import_ics' && args && (args.mode === 'append' || args.mode === 'replace'));
+  }
+  function stripSessionId(args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.prototype.hasOwnProperty.call(args, 'sessionId')) return args;
+    var out = Object.create(null);
+    Object.keys(args).forEach(function (key) { if (key !== 'sessionId') out[key] = args[key]; });
+    return out;
+  }
+  function validateSession(state, name, args) {
+    var isObject = !!args && typeof args === 'object' && !Array.isArray(args);
+    var provided = isObject && Object.prototype.hasOwnProperty.call(args, 'sessionId');
+    var value = provided ? args.sessionId : undefined;
+    var required = requiresSession(name, args);
+    if (provided && (typeof value !== 'string' || !SESSION_ID_PATTERN.test(value))) return { error: failure('INVALID_SESSION_ID', 'sessionId must be the namespace returned by get_calendar.') };
+    if (!state.sessionId) {
+      if (required || provided) return { error: failure('SESSION_ID_UNAVAILABLE', 'Secure page-session IDs are unavailable; native writes are disabled. The calendar UI remains available.') };
+      return { args: args, replayOnly: false };
+    }
+    if (required && !provided) return { error: failure('SESSION_ID_REQUIRED', 'Include sessionId from get_calendar; after reload or reconnect, read get_calendar again.') };
+    var stale = provided && value !== state.sessionId;
+    if (stale && !staleReplayOperation(name, args)) return { error: {
+      ok: false, error: { code: 'STALE_SESSION', message: 'This request belongs to another page session. Read get_calendar for the current sessionId and revision; only a retained create/import retry may replay.' }
+    } };
+    return { args: stripSessionId(args), replayOnly: !!stale };
+  }
   async function execute(state, name, args, options) {
     if (current !== state || state.destroyed || !state.registered || !state.enabled || !state.pageActive) {
       return failure('ADAPTER_DISABLED', 'Agent tools are not currently enabled.');
     }
     var externalSignal = options && options.signal;
     if (externalSignal && externalSignal.aborted) return failure('CANCELLED', 'The operation was cancelled.');
+    var session;
+    try { session = validateSession(state, name, args); }
+    catch (e) { session = { error: failure('INVALID_SESSION_ID', 'The page-session namespace could not be validated.') }; }
+    if (session.error) { invocationStatus(name, session.error); return session.error; }
     var controller = new root.AbortController();
     var forwardAbort = function () { controller.abort(externalSignal && externalSignal.reason); };
     if (externalSignal && typeof externalSignal.addEventListener === 'function') {
@@ -222,13 +280,16 @@
     state.activeExecutions.add(controller);
     status('Agent tool running: ' + name + '.', false);
     try {
-      state.host.flushPendingMetadata();
-      if (controller.signal.aborted) return failure('CANCELLED', 'The operation was cancelled.');
       if (!Object.prototype.hasOwnProperty.call(state.actions, name) || typeof state.actions[name] !== 'function') {
         return failure('UNKNOWN_ACTION', 'The requested calendar tool is not available.');
       }
-      var result = await state.actions[name](args, { signal: controller.signal });
+      if (!session.replayOnly) state.host.flushPendingMetadata();
+      if (controller.signal.aborted) return failure('CANCELLED', 'The operation was cancelled.');
+      var actionContext = { signal: controller.signal };
+      if (session.replayOnly) actionContext.replayOnly = true;
+      var result = await state.actions[name](session.args, actionContext);
       var serializable = cloneJson(result);
+      if (name === 'get_calendar' && serializable && serializable.ok === true) serializable.sessionId = state.sessionId;
       invocationStatus(name, serializable);
       return serializable;
     } catch (error) {
@@ -289,7 +350,9 @@
         state.registered = true;
         state.registrationController = controller;
         element('agent-tools-retry').hidden = true;
-        status('Agent tools are enabled and registered (9 tools).', false);
+        status(state.sessionId
+          ? 'Agent tools are enabled and registered (9 tools).'
+          : 'Agent tools are registered, but secure session IDs are unavailable; native writes are disabled. The calendar UI remains available.', !state.sessionId);
         return true;
       } catch (error) {
         controller.abort();
@@ -364,6 +427,7 @@
       registerPromise: null,
       registerPromiseActivation: null,
       activeExecutions: new Set(),
+      sessionId: createSessionId(),
       toggleListener: null,
       retryListener: null,
       pagehideListener: null,

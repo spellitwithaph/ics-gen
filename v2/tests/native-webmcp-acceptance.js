@@ -12,14 +12,18 @@
   var major = Number((/Chrome\/(\d+)/.exec(navigator.userAgent) || [])[1]);
   var tools = await context.getTools();
   var names = ['get_calendar', 'list_events', 'get_event', 'create_events', 'update_event', 'remove_events', 'import_ics', 'export_ics', 'set_calendar_options'];
-  var reports = [];
+  var reports = [], sessionId = null;
   function assert(ok, message) { if (!ok) throw new Error(message); }
   async function call(name, args) {
     var tool = tools.find(function (item) { return item.name === name && item.origin === location.origin; });
     assert(!!tool, 'Missing same-origin native tool: ' + name);
+    var wireArgs = Object.assign({}, args || {});
+    if (sessionId && !Object.prototype.hasOwnProperty.call(wireArgs, 'sessionId')) wireArgs.sessionId = sessionId;
     // Chrome <155 expects JSON text; 155+ accepts a serializable object.
-    var result = await context.executeTool(tool, major && major < 155 ? JSON.stringify(args) : args);
-    return typeof result === 'string' ? JSON.parse(result) : result;
+    var result = await context.executeTool(tool, major && major < 155 ? JSON.stringify(wireArgs) : wireArgs);
+    result = typeof result === 'string' ? JSON.parse(result) : result;
+    if (name === 'get_calendar' && result && result.ok === true) sessionId = result.sessionId;
+    return result;
   }
   async function ok(name, args) {
     var result = await call(name, args);
@@ -37,6 +41,7 @@
   await verify('discover nine native tools and runtime metadata', function () {
     assert(names.every(function (name) { return tools.some(function (t) { return t.name === name && t.origin === location.origin; }); }), 'Incomplete tool catalog');
     assert(initial.runtime && initial.runtime.deviceTimeZone && initial.runtime.storage, 'Missing runtime metadata');
+    assert(/^doc_[0-9a-f]{32}$/.test(sessionId), 'get_calendar did not return a fresh page-session namespace');
   });
   var fixtures = [2, 9, 16, 23].map(function (day, i) {
     return { title: 'WebMCP weekly meeting ' + (i + 1), allDay: false,
@@ -74,6 +79,10 @@
     var result = await call('update_event', { revision: rev - 1, appId: movedId, patch: { title: 'Must not apply' } });
     assert(!result.ok && result.error.code === 'STALE_REVISION', 'Stale write accepted');
     assert((await ok('get_calendar', {})).revision === rev, 'Rejected write advanced revision');
+    var wrongSession = 'doc_' + (sessionId.slice(4) === '0'.repeat(32) ? '1'.repeat(32) : '0'.repeat(32));
+    var namespaceStale = await call('update_event', { revision: rev, sessionId: wrongSession, appId: movedId, patch: { title: 'Wrong session must not apply' } });
+    assert(!namespaceStale.ok && namespaceStale.error.code === 'STALE_SESSION', 'Current numeric revision bypassed the page-session check');
+    assert((await ok('get_event', { appId: movedId })).event.title === fixtures[1].title, 'Wrong-session update mutated the event');
   });
   await verify('invalid date later in a batch causes no partial creation', async function () {
     var result = await call('create_events', { revision: rev, idempotencyKey: 'native-invalid-batch', events: [fixtures[0], {

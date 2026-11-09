@@ -72,31 +72,44 @@ On failure:
 {"ok": false, "error": {"code": "STALE_REVISION", "message": "...", "currentRevision": 124}}
 ```
 
+A native request from another page session can instead fail with `STALE_SESSION`;
+missing or unavailable secure namespaces report `SESSION_ID_REQUIRED` or
+`SESSION_ID_UNAVAILABLE`.
+
 Result fields vary by tool. Some errors also contain `details`. Unknown fields,
 non-JSON inputs, forbidden prototype keys, lone Unicode surrogates, and invalid
 values are rejected at runtime as well as by the registered JSON Schema.
 
-**Treat `revision` as an opaque safe integer.** Read it from `get_calendar`; do
-not assume it starts at zero or advances by exactly one across reloads. An
-intervening human edit, metadata change, or tool write can invalidate a request.
-After a stale error, read the current state and reconsider the operation.
+**Treat `revision` as an opaque safe integer scoped to the `sessionId` returned
+by `get_calendar`.** That result carries the current, cryptographically random
+page-session namespace, generated once per adapter connection/document (not a
+permission or secret).
+Include both `revision` and `sessionId` on every mutation; include the same pair
+on every `export_ics` chunk. A reload or a fresh adapter reconnect creates a new
+namespace. Disable/re-enable and pagehide/pageshow in the same document retain it.
+Read `get_calendar` again after a stale error and reconsider the operation.
+Numeric revisions can coincide across sessions; never use revision alone as a
+native mutation guard.
 
 | Tool | Inputs | Result / behavior |
 | --- | --- | --- |
-| `get_calendar` | optional `revision` | Event count, settings, limits, current revision, device timezone, WebMCP support, and persistence warnings/lock state. |
-| `list_events` | optional `revision`, `offset`, `limit` (1–50) | Concise summaries, `total`, `hasMore`, `nextOffset`. Insertion order, not the UI's date-sorted order. No text/date filters. |
-| `get_event` | `appId`, optional `revision` | Full supported event fields, including reminders and attendees. |
-| `create_events` | `revision`, `idempotencyKey`, `events` (1–200) | Atomic batch; generated opaque IDs and concise summaries. |
-| `update_event` | `revision`, `appId`, nonempty `patch` | Atomic patch with a stable app ID and ICS UID. |
-| `remove_events` | `revision`, unique `appIds` (1–200) | Requires approval; removes only reviewed records and offers Undo. |
-| `import_ics` | `mode`, `text`; also `revision` and `idempotencyKey` for writes | Explicit `preview`, `append`, or `replace`. Preview does not modify state. Append retains existing records; replace requires approval and offers Undo. |
-| `export_ics` | `revision`, optional `offset`, `limit` | ICS text, suggested filename, byte/character totals, `nextOffset`, and `complete`. No clipboard or download permission required. |
-| `set_calendar_options` | `revision`, nonempty `patch` | `name` (200), `desc` (1000), `filename` (100 Unicode code points), and `includeVtimezone` boolean. String fields accept null to clear. |
+| `get_calendar` | optional `revision`, optional `sessionId` | Event count, settings, current revision and `sessionId`, device timezone, support and persistence state. Omit `sessionId` to discover the current namespace. |
+| `list_events` | optional `revision`, optional `sessionId`, `offset`, `limit` (1–50) | Concise summaries, `total`, `hasMore`, `nextOffset`. Insertion order, not the UI's date-sorted order. No text/date filters. |
+| `get_event` | `appId`, optional `revision` and `sessionId` | Full supported event fields, including reminders and attendees. |
+| `create_events` | `revision`, `sessionId`, `idempotencyKey`, `events` (1–200) | Atomic batch; generated opaque IDs and concise summaries. |
+| `update_event` | `revision`, `sessionId`, `appId`, nonempty `patch` | Atomic patch with a stable app ID and ICS UID. |
+| `remove_events` | `revision`, `sessionId`, unique `appIds` (1–200) | Requires approval; removes only reviewed records and offers Undo. |
+| `import_ics` | `mode`, `text`; append/replace also require `revision`, `sessionId`, `idempotencyKey` | Explicit `preview`, `append`, or `replace`. Preview is read-only and can omit the namespace; writes are page-session-bound. Replace requires approval and offers Undo. |
+| `export_ics` | `revision`, `sessionId`, optional `offset`, `limit` | ICS text, suggested filename, byte/character totals, `nextOffset`, and `complete`. Keep the same namespace and revision across chunks. |
+| `set_calendar_options` | `revision`, `sessionId`, nonempty `patch` | `name` (200), `desc` (1000), `filename` (100 Unicode code points), and `includeVtimezone` boolean. String fields accept null to clear. |
 
 Read-only tools never render, save, or advance the calendar revision. They read
-the committed calendar, not an unfinished form draft. Pending toolbar edits are
-flushed before a native tool invocation, so a previously read revision may then
-correctly be stale. Agent writes refresh the same UI/preview/storage and retain
+the committed calendar, not an unfinished form draft. Reads may omit `sessionId`
+for discovery; if supplied, a stale namespace is rejected. Pending toolbar edits
+are flushed before a current-session tool invocation, so a previously read
+revision may then correctly be stale. Non-replay session mismatches are rejected
+before that flush; stale create/import retries skip it and may only return a
+retained replay. Agent writes refresh the same UI/preview/storage and retain
 human drafts; saving an edit whose target changed requires explicit resolution.
 
 Use opaque **`appId`**, never list positions or ICS `uid`, to address a record.
@@ -148,29 +161,41 @@ RFC3339 instant **with seconds and an explicit offset**, such as
 
 Create/import writes require an ASCII `idempotencyKey` of 8–128 characters
 (letters, digits, `.`, `_`, `:`, `-`). Generate it once per intended operation.
-Retry the **same original request**, including its original revision/key. JSON
-object property order is irrelevant; array order and values remain significant.
-A different request with a retained key returns `IDEMPOTENCY_CONFLICT`.
+Retry the **same original request**, including its original revision, key, and
+`sessionId`. JSON object property order is irrelevant; array order and values
+remain significant. A different request with a retained key returns
+`IDEMPOTENCY_CONFLICT`.
 
-A replay returns `replayed: true` and the **original response revision**. Read
-`get_calendar` again before the next write: the current calendar may have changed
-since that original operation, and some original records may have been removed.
+A replay returns `replayed: true` and the **original response revision**. After
+a reload or reconnect, retry only by sending that unchanged original request
+with its old `sessionId`; never replace the old namespace with the new one for a
+retry. The adapter permits an old-session create/import request to return only a
+validated retained replay. If the original operation was not committed or its
+entry was evicted, it fails `STALE_REVISION` even if the numeric revision happens
+to match. Old-session update/remove/options/export requests fail `STALE_SESSION`.
+For a new intended operation, read `get_calendar` and use its current revision
+and namespace. A replay does not imply that the current calendar still contains
+the original records.
 
-Events, all settings, IDs, revision, and bounded retry history are saved together
-in storage envelope **v5**, with control-state **v2**. The last 32 entries are
-retained subject to a 3 MiB control-state budget. After eviction, old revisions
-fail safely instead of duplicating the old operation. Legacy v1–v4 event storage
-is readable. Unknown/corrupt control state, UID, settings, or identity data locks
-saving and preserves the original payload until an explicit event-list change.
+Events, all settings, IDs, numeric revision, and bounded retry history are
+saved together in storage envelope **v5**, with control-state **v2**. The last
+32 entries are retained subject to a 3 MiB control-state budget. The
+cryptographically random `sessionId` belongs to the live WebMCP adapter
+connection/document only; it is never persisted. It is a namespace, not an
+authorization secret. Legacy v1–v4 event storage is readable. Unknown/corrupt
+control state, UID, settings, or identity data locks saving and preserves the
+original payload until an explicit event-list change.
 The integrity checksum detects corruption, not malicious same-origin code that
 can rewrite both a checksum and its data.
 
 Check `runtime.storage` and `persistenceWarnings`, plus mutation warnings. If
 storage is blocked or full, the change may exist only in this tab; export it
 before leaving. Durable cross-reload replay is impossible without a successful
-save. Fresh revision epochs prevent an unpersisted old request from silently
-becoming a new write after reload. There is no multi-tab collaborative editing
-or cross-device synchronization protocol.
+save. The page-session namespace prevents a native request from another
+Document from mutating restored data even when its numeric revision collides;
+only retained create/import commits can replay. If secure randomness is
+unavailable, native writes fail closed while the human UI remains usable. There
+is no multi-tab collaborative editing or cross-device synchronization protocol.
 
 ### Limits and export chunks
 
@@ -183,7 +208,9 @@ or cross-device synchronization protocol.
   capacity overflow; it does not silently truncate a batch to fit.
 - Export `limit` is 1–65,536 UTF-16 code units. Start at offset zero, concatenate
   `ics`, and continue from returned `nextOffset` until `complete` is true, using
-  the same revision throughout. An offset inside a surrogate pair is rejected.
+  the same revision and `sessionId` throughout. If the page reloads, fetch a new
+  calendar/session snapshot and restart at offset zero. An offset inside a
+  surrogate pair is rejected.
   The special `limit: 1` case returns two units if needed to include one complete
   supplementary character, guaranteeing forward progress.
 - HTML maxlength counts UTF-16 units, so the name/filename form controls may
@@ -230,9 +257,9 @@ with a different invocation format.
 
 Complete the manual/agent-assisted gate with those disposable fixtures:
 
-1. Invoke `get_calendar` to get the current revision, then
-   `webmcp invoke remove_events --params '<JSON>' --detach`, supplying that
-   revision and a returned `appId`. Record the invocation ID.
+1. Invoke `get_calendar` to get the current revision and `sessionId`, then
+   `webmcp invoke remove_events --params '<JSON>' --detach`, supplying both plus
+   a returned `appId`. Record the invocation ID.
 2. Inspect the visible affected-event review. Cancel: the invocation must not
    mutate the calendar. Use `webmcp result <id>` to inspect its result.
 3. Repeat and approve using a real browser click, then click Undo promptly.
@@ -245,16 +272,22 @@ Complete the manual/agent-assisted gate with those disposable fixtures:
 6. Keep a human draft in the form while tools modify the calendar; verify it
    remains. Try saving a draft whose edit target changed: it must not overwrite
    newer data silently.
-7. Reload, re-enable access, and retry the original create/import request. Check
-   replay, no duplicates, stable app ID/UID, exact settings, and unlocked storage.
-   Old unrelated writes must fail `STALE_REVISION`.
+7. Reload, re-enable access, and read the new `sessionId`. Retry the unchanged
+   original create/import request with its **old** session namespace and original
+   numeric revision/key. A retained committed request may replay; an uncommitted
+   or evicted request must fail `STALE_REVISION` even if the number now matches.
+   Old update/remove/options/export requests must fail `STALE_SESSION`. Check no
+   duplicates, stable app ID/UID, exact settings, and unlocked storage.
 8. Disable access: discovery returns zero tools. Re-enable: exactly nine tools,
    no duplicate registrations. Repeat in an unsupported browser: human event
    creation/sample loading still works and the page has no JavaScript errors.
 
 Use `webmcp list <name>` for schemas and `webmcp invoke <name> --params '<JSON>'`
-for deterministic calls. Observe both DevTools' native invocation log and the
-visible app. Tool success alone is not proof the intended state changed.
+for deterministic calls. A mutation argument looks like
+`{"revision": 12, "sessionId": "doc_<32 lowercase hex characters>", ...}`;
+copy the literal namespace returned by `get_calendar`, do not synthesize or
+replace it. Observe both DevTools' native invocation log and the visible app.
+Tool success alone is not proof the intended state changed.
 
 ### Chrome DevTools MCP or Inspector alternative
 
@@ -294,11 +327,16 @@ needs testing with the agent/model the user intends to deploy.
 
 `ics.js` and `ics-parse.js` remain the generation/parsing libraries.
 `calendar-actions.js` owns validated tool operations, transactional mutations,
-revisions, identities, and retry state. Human form-specific normalization stays
-in `app.js`, but all human mutation paths use the trusted `runHostMutation`
-boundary. `webmcp.js` receives the shared service through the closure-scoped app
-seam after restore, registers tools, and manages cancellation/lifecycle. It does
-not export the calendar or action instance on `window`.
+numeric revisions, identities, and retry state. Human form-specific
+normalization stays in `app.js`, but all human mutation paths use the trusted
+`runHostMutation` boundary. `webmcp.js` owns a fresh cryptographically random
+page-session namespace per adapter connection, validates it at the native
+transport boundary, strips it before calling the private action service, and
+allows stale-session create/import calls only in replay-only context. The token
+is not persisted and is not an authorization capability. The adapter receives
+the shared service through the closure-scoped app seam after restore, registers
+tools, and manages cancellation/lifecycle. It does not export the calendar or
+action instance on `window`.
 
 The website runtime requires only the local scripts already loaded by
 `v2/index.html`. No MCP endpoint, agent framework, npm runtime install, clipboard

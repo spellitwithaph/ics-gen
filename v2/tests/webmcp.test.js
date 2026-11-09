@@ -3,19 +3,32 @@
 var AppHarness = require('./app-harness');
 var TOOL_NAMES = ['get_calendar', 'list_events', 'get_event', 'create_events', 'update_event', 'remove_events', 'import_ics', 'export_ics', 'set_calendar_options'];
 
-function boot(modelContext) {
-  var storage = AppHarness.makeStorage();
+function boot(modelContext, storage, harnessOptions) {
+  storage = storage || AppHarness.makeStorage();
   var connection = null;
-  var app = AppHarness.createApp(storage, function (value) { connection = value; }, modelContext);
+  var app = AppHarness.createApp(storage, function (value) { connection = value; }, modelContext, harnessOptions);
   assert.ok(connection);
   return { app: app, storage: storage, connection: connection, modelContext: modelContext };
 }
-async function enable(host) { return host.app.adapter.setEnabled(true); }
+async function enable(host) {
+  var enabled = await host.app.adapter.setEnabled(true);
+  if (enabled && host.modelContext) {
+    var info = await host.modelContext.executeTool(toolDefinition(host.modelContext, 'get_calendar'), toolArgs(host.app, {}));
+    assert.eq(info.ok, true);
+    host.sessionId = info.sessionId;
+  }
+  return enabled;
+}
 function submitTitle(app, title) {
   app.document.getElementById('title').value = title;
   app.document.getElementById('event-form').dispatchEvent(new AppHarness.FakeEvent('submit', { cancelable: true }));
 }
 function toolArgs(app, value) { return app.toVm(value); }
+function agentArgs(host, value) {
+  var tagged = Object.assign({}, value || {});
+  if (host.sessionId) tagged.sessionId = host.sessionId;
+  return toolArgs(host.app, tagged);
+}
 async function list(host) {
   return host.connection.actions.list_events(toolArgs(host.app, {}));
 }
@@ -45,18 +58,27 @@ test('imperative adapter registers exactly nine strict tools with conservative a
     assert.eq(tool.annotations.untrustedContentHint, true);
   });
   assert.eq(toolDefinition(context, 'get_calendar').annotations.readOnlyHint, true);
+  assert.match(host.sessionId, /^doc_[0-9a-f]{32}$/);
   assert.eq(toolDefinition(context, 'list_events').annotations.readOnlyHint, true);
   assert.eq(toolDefinition(context, 'export_ics').annotations.readOnlyHint, true);
   assert.eq(toolDefinition(context, 'remove_events').annotations.consequentialHint, true);
   assert.eq(toolDefinition(context, 'import_ics').annotations.consequentialHint, true);
-  assert.eq(toolDefinition(context, 'create_events').inputSchema.required.join(','), 'revision,idempotencyKey,events');
+  assert.eq(toolDefinition(context, 'create_events').inputSchema.required.join(','), 'revision,sessionId,idempotencyKey,events');
+  assert.eq(toolDefinition(context, 'create_events').inputSchema.properties.sessionId.pattern, '^doc_[0-9a-f]{32}$');
+  assert.eq(toolDefinition(context, 'update_event').inputSchema.required.join(','), 'revision,sessionId,appId,patch');
+  assert.eq(toolDefinition(context, 'remove_events').inputSchema.required.join(','), 'revision,sessionId,appIds');
+  assert.eq(toolDefinition(context, 'set_calendar_options').inputSchema.required.join(','), 'revision,sessionId,patch');
+  assert.eq(toolDefinition(context, 'export_ics').inputSchema.required.join(','), 'revision,sessionId');
+  var importSchema = toolDefinition(context, 'import_ics').inputSchema;
+  assert.eq(importSchema.required.join(','), 'mode,text');
+  assert.eq(importSchema.allOf[0].then.required.join(','), 'revision,sessionId,idempotencyKey');
+  assert.eq(toolDefinition(context, 'get_calendar').inputSchema.required, undefined);
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.appIds.maxItems, 200);
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.appIds.items.pattern, '^evt_[A-Za-z0-9_-]{16,100}$');
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.confirmed, undefined);
-  var importSchema = toolDefinition(context, 'import_ics').inputSchema;
   assert.includes(JSON.stringify(importSchema.allOf), 'idempotencyKey');
   assert.includes(importSchema.properties.text.description, '2 MiB of UTF-8 bytes');
-  assert.includes(host.app.document.getElementById('agent-tools-status').textContent, '9 tools');
+  assert.includes(host.app.document.getElementById('agent-tools-status').textContent, 'get_calendar');
 });
 
 test('tool execution returns serializable structured results and runtime persistence/timezone metadata', async function () {
@@ -79,18 +101,174 @@ test('tool execution returns serializable structured results and runtime persist
     }]
   }));
   assert.eq(created.ok, true);
-  var listed = await context.executeTool(toolDefinition(context, 'list_events'), toolArgs(host.app, { revision: 2 }));
+  var listed = await context.executeTool(toolDefinition(context, 'list_events'), agentArgs(host, { revision: 2 }));
   assert.eq(listed.ok, true);
   assert.eq(listed.events.length, 2);
   assert.eq(listed.events.some(function (event) { return event.description !== undefined || event.attendees !== undefined; }), false);
-  var full = await context.executeTool(toolDefinition(context, 'get_event'), toolArgs(host.app, { appId: created.created[0].appId }));
+  var full = await context.executeTool(toolDefinition(context, 'get_event'), agentArgs(host, { appId: created.created[0].appId }));
   assert.eq(full.ok, true);
   assert.includes(full.event.description, 'sensitive long body');
 
-  var invalid = await context.executeTool(toolDefinition(context, 'list_events'), toolArgs(host.app, { limit: 51 }));
+  var invalid = await context.executeTool(toolDefinition(context, 'list_events'), agentArgs(host, { limit: 51 }));
   assert.eq(invalid.ok, false);
   assert.eq(invalid.error.code, 'INVALID_INPUT');
   assert.includes(host.app.document.getElementById('agent-tools-status').textContent, 'INVALID_INPUT');
+});
+
+test('page-session IDs are per connection, never stored, and old committed create/import requests only replay', async function () {
+  var storage = AppHarness.makeStorage();
+  var context1 = AppHarness.createModelContext();
+  var first = boot(context1, storage);
+  await enable(first);
+  var oldSession = first.sessionId;
+  assert.match(oldSession, /^doc_[0-9a-f]{32}$/);
+  var createPayload = { revision: 0, idempotencyKey: 'session-create-once', events: [{ title: 'Committed create', allDay: false, start: '2027-04-12T10:00:00Z' }] };
+  var createArgs = Object.assign({}, createPayload, { sessionId: oldSession });
+  var created = await context1.executeTool(toolDefinition(context1, 'create_events'), toolArgs(first.app, createArgs));
+  assert.eq(created.ok, true);
+  var text = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:session-import\r\nDTSTART:20270413T100000Z\r\nDTEND:20270413T110000Z\r\nSUMMARY:Committed import\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+  var importPayload = { revision: created.revision, mode: 'append', idempotencyKey: 'session-import-once', text: text };
+  var importArgs = Object.assign({}, importPayload, { sessionId: oldSession });
+  var imported = await context1.executeTool(toolDefinition(context1, 'import_ics'), toolArgs(first.app, importArgs));
+  assert.eq(imported.ok, true);
+  assert.eq((await list(first)).events.length, 2);
+  assert.eq(storage.getItem('ics-gen-v2').indexOf(oldSession), -1, 'page session must not be persisted');
+
+  var context2 = AppHarness.createModelContext();
+  var second = boot(context2, storage);
+  await enable(second);
+  assert.ok(second.sessionId !== oldSession, 'reload must establish a new namespace');
+  var createReplay = await context2.executeTool(toolDefinition(context2, 'create_events'), toolArgs(second.app, createArgs));
+  var importReplay = await context2.executeTool(toolDefinition(context2, 'import_ics'), toolArgs(second.app, importArgs));
+  assert.eq(createReplay.ok, true);
+  assert.eq(createReplay.replayed, true);
+  assert.eq(importReplay.ok, true);
+  assert.eq(importReplay.replayed, true);
+  assert.eq((await list(second)).events.length, 2);
+});
+
+test('stale native sessions fail closed even when numeric revisions match, except retained create/import replay', async function () {
+  var storage = AppHarness.makeStorage();
+  var context1 = AppHarness.createModelContext();
+  var first = boot(context1, storage);
+  await enable(first);
+  var oldSession = first.sessionId;
+  var created = await context1.executeTool(toolDefinition(context1, 'create_events'), agentArgs(first, {
+    revision: 0, idempotencyKey: 'session-stale-seed', events: [{ title: 'Keep me', allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(created.ok, true);
+
+  var context2 = AppHarness.createModelContext();
+  var second = boot(context2, storage);
+  await enable(second);
+  var current = (await context2.executeTool(toolDefinition(context2, 'get_calendar'), toolArgs(second.app, {}))).revision;
+  var id = created.created[0].appId;
+  var nameInput = second.app.document.getElementById('calendar-name');
+  nameInput.value = 'Pending human draft';
+  async function stale(name, args, code) {
+    var result = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { sessionId: oldSession })));
+    assert.eq(result.ok, false, name + ' accepted an old page session');
+    assert.eq(result.error.code, code, name + ' returned the wrong session error');
+    if (name === 'create_events' || name === 'import_ics') {
+      var repeated = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { sessionId: oldSession })));
+      assert.eq(repeated.ok, false);
+      assert.eq(repeated.error.code, code, 'an unrecorded old-session key must remain replay-only');
+    }
+    assert.eq(second.connection.actions.getRevision(), current);
+    assert.eq(second.app.document.getElementById('agent-confirmation').hidden, true, 'stale removal must not open approval');
+  }
+  var missing = await context2.executeTool(toolDefinition(context2, 'create_events'), toolArgs(second.app, {
+    revision: current, idempotencyKey: 'session-missing-01', events: [{ title: 'No token', allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(missing.error.code, 'SESSION_ID_REQUIRED');
+  var malformed = await context2.executeTool(toolDefinition(context2, 'create_events'), toolArgs(second.app, {
+    revision: current, sessionId: 'bad', idempotencyKey: 'session-malformed-01', events: [{ title: 'Bad token', allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(malformed.error.code, 'INVALID_SESSION_ID');
+  var missingImport = await context2.executeTool(toolDefinition(context2, 'import_ics'), toolArgs(second.app, {
+    revision: current, mode: 'append', idempotencyKey: 'session-missing-import', text: 'BEGIN:VCALENDAR\\r\\nEND:VCALENDAR\\r\\n'
+  }));
+  assert.eq(missingImport.error.code, 'SESSION_ID_REQUIRED');
+  var missingExport = await context2.executeTool(toolDefinition(context2, 'export_ics'), toolArgs(second.app, { revision: current }));
+  assert.eq(missingExport.error.code, 'SESSION_ID_REQUIRED');
+  await stale('update_event', { revision: current, appId: id, patch: { title: 'Must not update' } }, 'STALE_SESSION');
+  await stale('remove_events', { revision: current, appIds: [id] }, 'STALE_SESSION');
+  await stale('set_calendar_options', { revision: current, patch: { name: 'Must not set' } }, 'STALE_SESSION');
+  await stale('create_events', { revision: current, idempotencyKey: 'uncached-old-create', events: [{ title: 'Must not create', allDay: false, start: '2027-04-14T10:00:00Z' }] }, 'STALE_REVISION');
+  var ics = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:uncached-old\r\nDTSTART:20270415T100000Z\r\nDTEND:20270415T110000Z\r\nSUMMARY:Must not import\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+  await stale('import_ics', { revision: current, mode: 'append', idempotencyKey: 'uncached-old-import', text: ics }, 'STALE_REVISION');
+  await stale('export_ics', { revision: current, offset: 0, limit: 100 }, 'STALE_SESSION');
+  await stale('list_events', { revision: current }, 'STALE_SESSION');
+  var finalList = await second.connection.actions.list_events(second.app.toVm({}));
+  assert.eq(finalList.events.length, 1);
+  assert.eq(finalList.revision, current);
+  assert.eq(nameInput.value, 'Pending human draft', 'stale requests must not flush pending human metadata');
+});
+
+test('an old undurable update cannot pass a forced numeric revision collision after reload', async function () {
+  var storage = AppHarness.makeStorage();
+  var context1 = AppHarness.createModelContext();
+  var first = boot(context1, storage);
+  await enable(first);
+  submitTitle(first.app, 'Durable original');
+  var event = (await list(first)).events[0];
+  assert.eq(first.connection.actions.getRevision(), 1);
+  storage.failWrites = true;
+  var firstUpdate = await context1.executeTool(toolDefinition(context1, 'update_event'), agentArgs(first, {
+    revision: 1, appId: event.appId, patch: { title: 'Undurable update one' }
+  }));
+  assert.eq(firstUpdate.ok, true);
+  assert.eq(firstUpdate.revision, 2);
+  var staleOriginalRequest = { revision: 2, sessionId: first.sessionId, appId: event.appId, patch: { title: 'Undurable update two' } };
+  var secondUpdate = await context1.executeTool(toolDefinition(context1, 'update_event'), toolArgs(first.app, staleOriginalRequest));
+  assert.eq(secondUpdate.ok, true);
+  assert.eq(secondUpdate.revision, 3);
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).controlState.revision, 1, 'only revision one was durable');
+  storage.failWrites = false;
+
+  var realCrypto = require('crypto').webcrypto;
+  var stepOneCrypto = {
+    randomUUID: function () { return realCrypto.randomUUID(); },
+    getRandomValues: function (array) { array.fill(0); return array; }
+  };
+  var context2 = AppHarness.createModelContext();
+  var second = boot(context2, storage, { crypto: stepOneCrypto });
+  await enable(second);
+  assert.eq(second.connection.actions.getRevision(), 2, 'force persisted revision one plus the smallest allowed step');
+  assert.ok(second.sessionId !== first.sessionId);
+  var rejected = await context2.executeTool(toolDefinition(context2, 'update_event'), toolArgs(second.app, staleOriginalRequest));
+  assert.eq(rejected.ok, false);
+  assert.eq(rejected.error.code, 'STALE_SESSION');
+  var retained = await second.connection.actions.get_event(second.app.toVm({ appId: event.appId }));
+  assert.eq(retained.event.title, 'Durable original');
+  assert.eq(second.connection.actions.getRevision(), 2);
+});
+
+test('page namespaces use Web Crypto getRandomValues when randomUUID is unavailable', async function () {
+  var realCrypto = require('crypto').webcrypto;
+  var context = AppHarness.createModelContext();
+  var host = boot(context, null, { crypto: { getRandomValues: realCrypto.getRandomValues.bind(realCrypto) } });
+  assert.eq(await enable(host), true);
+  assert.match(host.sessionId, /^doc_[0-9a-f]{32}$/);
+});
+
+test('secure-random unavailability disables native writes but leaves human calendar editing enabled', async function () {
+  var context = AppHarness.createModelContext();
+  var storage = AppHarness.makeStorage();
+  var host = boot(context, storage, { crypto: false });
+  assert.eq(await enable(host), true);
+  assert.eq(host.sessionId, null);
+  var info = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
+  assert.eq(info.ok, true);
+  assert.eq(info.sessionId, null);
+  var denied = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
+    revision: 0, idempotencyKey: 'no-crypto-write-01', events: [{ title: 'Agent denied', allDay: false, start: '2027-04-12T10:00:00Z' }]
+  }));
+  assert.eq(denied.ok, false);
+  assert.eq(denied.error.code, 'SESSION_ID_UNAVAILABLE');
+  submitTitle(host.app, 'Human remains enabled');
+  assert.eq((await list(host)).events.length, 1);
+  assert.eq(host.connection.actions.getRevision(), 1);
 });
 
 test('unsupported browsers keep the normal calendar UI usable and expose no tools', async function () {
@@ -129,13 +307,20 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   await host.app.adapter.connect({ actions: host.connection.actions, host: host.connection.host });
   assert.eq(context.registrations.length, 9);
 
+  var documentSession = host.sessionId;
   host.app.window.dispatchEvent(new AppHarness.FakeEvent('pagehide'));
   assert.eq(context.tools.size, 0);
   host.app.window.dispatchEvent(new AppHarness.FakeEvent('pageshow'));
   await shortWait();
   assert.eq(context.tools.size, 9);
   assert.eq(context.registrations.length, 18);
+  var afterPageshow = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
+  assert.eq(afterPageshow.sessionId, documentSession, 'pagehide/pageshow must retain the document namespace');
 
+  assert.eq(await host.app.adapter.setEnabled(false), true);
+  assert.eq(await host.app.adapter.setEnabled(true), true);
+  var afterToggle = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
+  assert.eq(afterToggle.sessionId, documentSession, 'disable/re-enable in one document keeps its namespace');
   assert.eq(await host.app.adapter.setEnabled(false), true);
   assert.eq(context.tools.size, 0);
   await host.app.adapter.disconnect();
@@ -144,6 +329,8 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   await host.app.adapter.connect({ actions: host.connection.actions, host: host.connection.host });
   assert.eq(await host.app.adapter.setEnabled(true), true);
   assert.eq(context.tools.size, 9);
+  var afterReconnect = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
+  assert.ok(afterReconnect.sessionId !== documentSession, 'a fresh connect gets a fresh namespace');
 });
 
 test('supplementary Unicode schema length matches action validation', async function () {
@@ -152,13 +339,13 @@ test('supplementary Unicode schema length matches action validation', async func
   await enable(host);
   assert.eq(toolDefinition(context, 'create_events').inputSchema.properties.events.items.properties.title.maxLength, 300);
   var title = '😀'.repeat(200);
-  var created = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
+  var created = await context.executeTool(toolDefinition(context, 'create_events'), agentArgs(host, {
     revision: host.connection.actions.getRevision(), idempotencyKey: 'webmcp-emoji-title-01',
     events: [{ title: title, allDay: false, start: '2027-04-12T10:00:00Z' }]
   }));
   assert.eq(created.ok, true);
   assert.eq(Array.from(created.created[0].title).length, 200);
-  var tooLong = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
+  var tooLong = await context.executeTool(toolDefinition(context, 'create_events'), agentArgs(host, {
     revision: created.revision, idempotencyKey: 'webmcp-emoji-title-02',
     events: [{ title: '😀'.repeat(301), allDay: false, start: '2027-04-12T10:00:00Z' }]
   }));
@@ -193,7 +380,7 @@ test('removal confirmation shows exact titles/times, rejects synthetic clicks, c
   host.app.document.getElementById('title').value = 'Unsubmitted form draft';
 
   var controller = new AbortController();
-  var removePromise = context.executeTool(toolDefinition(context, 'remove_events'), toolArgs(host.app, {
+  var removePromise = context.executeTool(toolDefinition(context, 'remove_events'), agentArgs(host, {
     revision: 1, appIds: [initial.appId]
   }), { signal: controller.signal });
   await waitForDialog(host.app);
@@ -211,7 +398,7 @@ test('removal confirmation shows exact titles/times, rejects synthetic clicks, c
   assert.eq(host.app.document.getElementById('agent-confirmation').hidden, true);
   assert.eq((await list(host)).events.length, 1);
 
-  var userCancel = context.executeTool(toolDefinition(context, 'remove_events'), toolArgs(host.app, {
+  var userCancel = context.executeTool(toolDefinition(context, 'remove_events'), agentArgs(host, {
     revision: 1, appIds: [initial.appId]
   }));
   await waitForDialog(host.app);
@@ -220,7 +407,7 @@ test('removal confirmation shows exact titles/times, rejects synthetic clicks, c
   assert.eq(declined.ok, false);
   assert.eq(declined.error.code, 'APPROVAL_REQUIRED');
 
-  var approved = context.executeTool(toolDefinition(context, 'remove_events'), toolArgs(host.app, {
+  var approved = context.executeTool(toolDefinition(context, 'remove_events'), agentArgs(host, {
     revision: 1, appIds: [initial.appId]
   }));
   await waitForDialog(host.app);
@@ -243,7 +430,7 @@ test('human mutation invalidates a pending approval; replace review lists old an
   await enable(host);
   submitTitle(host.app, 'Current event');
   var current = (await list(host)).events[0];
-  var pending = context.executeTool(toolDefinition(context, 'remove_events'), toolArgs(host.app, {
+  var pending = context.executeTool(toolDefinition(context, 'remove_events'), agentArgs(host, {
     revision: 1, appIds: [current.appId]
   }));
   await waitForDialog(host.app);
@@ -255,7 +442,7 @@ test('human mutation invalidates a pending approval; replace review lists old an
   assert.eq((await list(host)).events.length, 2);
 
   var ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:replacement', 'DTSTART:20270412T100000Z', 'DTEND:20270412T110000Z', 'SUMMARY:Replacement event', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n');
-  var replace = context.executeTool(toolDefinition(context, 'import_ics'), toolArgs(host.app, {
+  var replace = context.executeTool(toolDefinition(context, 'import_ics'), agentArgs(host, {
     revision: 2, mode: 'replace', idempotencyKey: 'webmcp-replace-001', text: ics
   }));
   await waitForDialog(host.app);
