@@ -1,6 +1,6 @@
 # ICS Generator
 
-A dependency-free **iCalendar (.ics) generator that runs entirely in the browser** — built for static-site hosting. No server-side code, no build step, no API keys. The demo page's only third-party request is Cloudflare Web Analytics (cookie-free visit counting; event data never leaves the browser).
+A dependency-free **iCalendar (.ics) generator that runs in the browser** — built for static-site hosting. No server-side code, no build step, no API keys. The page has no event-data upload endpoint. If optional WebMCP agent tools are enabled, connected agents can read or change the calendar and an agent/model provider may receive tool results.
 
 - Generate `.ics` files with a few lines of plain JavaScript
 - Pick a **time zone** per event in the demo form — defaults to your device's zone, with `UTC` and every IANA zone available
@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T19:04:57Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T19:43:28Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -38,7 +38,8 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   `IcsGenerator.Calendar`. It uses stable opaque app IDs separate from ICS UIDs,
   revision checks, explicit timezone/DST inputs, atomic writes, retry
   idempotency, bounded pagination/export chunks, and a fail-closed host approval
-  callback for removals/replacements. The agent adapter is not implemented yet.
+  callback for removals/replacements; destructive actions stay fail-closed until
+  a trusted host UI approves the exact operation and revision.
 - **Shared UI/action lifecycle (milestone 2)** — `v2/app.js` creates the shared
   service after restore; human add/edit/duplicate/remove/clear/sample/import/
   undo and toolbar-setting changes use `actions.runHostMutation` to synchronize
@@ -46,7 +47,17 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   without changing the ICS UID, stale edit drafts are retained, and newer tool
   commits dismiss older Undo snapshots. An optional
   `IcsWebMcp.connect({actions, host})` seam is invoked
-  after initialization when present; this is not the adapter or native WebMCP.
+  after initialization; this is the seam consumed by the milestone-3 adapter,
+  not a claim that every browser supports WebMCP.
+- **Imperative WebMCP adapter (milestone 3)** — `v2/webmcp.js` feature-detects
+  only `document.modelContext`, registers exactly nine strict-schema tools, and
+  cleans registrations up on disable, disconnect, or page lifecycle changes.
+  Access starts off. The panel explains agent/provider data sharing. Remove and
+  replace show bounded event previews and require a trusted user confirmation
+  tied to the reviewed revision; approval expires and can be cancelled. Agent
+  removals/replacements expose a safe Undo. Mock API tests cover registration,
+  discovery, lifecycle, errors, cancellation, and privacy; native browser support
+  has not been verified.
 - **Persistence** — events, opaque app IDs, calendar name, download filename,
   and VTIMEZONE preference are saved in the browser's localStorage, so identity
   and state survive reloads. Saved data is treated as untrusted: an unreadable
@@ -78,7 +89,7 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   the list panel summarizing the next event (the earliest one).
 
 The v2 libraries and shared action service ship with the repo's zero-dependency
-Node test suite: 139 passing tests covering generator/parser behavior plus
+Node test suite: 157 passing tests covering generator/parser behavior plus
 validated calendar actions (atomic batches, duplicate UIDs, stable IDs, stale
 revisions, retries, strict dates and DST folds/gaps, advanced patch preservation,
 import limits/warnings, cancellation, host failures, and bounded ICS export).

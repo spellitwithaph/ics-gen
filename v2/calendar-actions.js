@@ -445,6 +445,18 @@
       error('CALENDAR_INVALID', 'A calendar event cannot be safely represented by the action contract.', { reason: safeWarning(String(e && e.message || e)) });
     }
   }
+  function serializeSummary(ev, id) {
+    var summary = {
+      appId: id,
+      uid: safeWarning(String(ev && ev.uid || '')),
+      title: safeWarning(String(ev && ev.options && ev.options.title || 'Untitled event')),
+      allDay: !!(ev && ev.allDay),
+      start: ev && ev.start ? eventDateToJson(ev.start, !!ev.allDay) : null,
+      end: ev && ev.end ? eventDateToJson(ev.end, !!ev.allDay) : null
+    };
+    if (ev && ev.options && typeof ev.options.timezone === 'string') summary.timezone = ev.options.timezone;
+    return summary;
+  }
   function utf8Length(s) {
     var bytes = 0;
     for (var i = 0; i < s.length; i++) {
@@ -487,8 +499,10 @@
     var exportCache = null;
     var lastFingerprint = null;
     var settingsReader = typeof config.getSettings === 'function' ? config.getSettings : null;
+    var runtimeReader = typeof config.getRuntimeMetadata === 'function' ? config.getRuntimeMetadata : null;
     var commitHook = typeof config.onCommit === 'function' ? config.onCommit : null;
     var approvalHook = typeof config.authorizeDestructive === 'function' ? config.authorizeDestructive : null;
+    var mutationListeners = [];
 
     function currentSettings() {
       var base = {
@@ -566,15 +580,67 @@
     function checkSignal(context) {
       if (context && context.signal && context.signal.aborted) error('CANCELLED', 'The operation was cancelled before commit.');
     }
-    async function approve(operation, summary) {
+    function frozenCopy(value) {
+      var copy = JSON.parse(JSON.stringify(value));
+      (function freeze(node) {
+        if (!node || typeof node !== 'object' || Object.isFrozen(node)) return;
+        Object.keys(node).forEach(function (key) { freeze(node[key]); });
+        Object.freeze(node);
+      })(copy);
+      return copy;
+    }
+    function approvalFingerprint(operation, capturedRevision, data) {
+      var source = JSON.stringify({ operation: operation, revision: capturedRevision, data: data });
+      var a = 2166136261, b = 2246822519;
+      for (var i = 0; i < source.length; i++) {
+        var c = source.charCodeAt(i);
+        a = Math.imul(a ^ c, 16777619);
+        b = Math.imul(b ^ (c + i), 3266489917);
+      }
+      return 'approval-' + capturedRevision + '-' + (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
+    }
+    function approvalEventData(ev, id) { return { appId: id, uid: ev.uid, event: eventToSpec(ev) }; }
+    async function approve(operation, summary, preview, capturedData, context) {
       if (!approvalHook) error('APPROVAL_REQUIRED', 'This destructive action requires a trusted host confirmation callback.');
-      var accepted;
-      try { accepted = await approvalHook({ operation: operation, revision: revision, summary: summary }); }
-      catch (e) { error('HOST_ERROR', 'The host confirmation callback failed.', { phase: 'approval' }); }
-      if (accepted !== true) error('APPROVAL_REQUIRED', 'The host did not approve this destructive action.');
+      var signal = context && context.signal;
+      if (signal && signal.aborted) error('CANCELLED', 'The operation was cancelled before confirmation.');
+      var capturedRevision = revision;
+      var request = Object.freeze({
+        operation: operation,
+        revision: capturedRevision,
+        summary: frozenCopy(summary),
+        preview: frozenCopy(preview),
+        fingerprint: approvalFingerprint(operation, capturedRevision, capturedData),
+        signal: signal || null
+      });
+      var approvalPromise = Promise.resolve().then(function () { return approvalHook(request); }).then(
+        function (value) { return { type: 'approval', value: value }; },
+        function (reason) { return { type: 'failure', reason: reason }; }
+      );
+      var outcome;
+      var abortListener = null;
+      if (signal && typeof signal.addEventListener === 'function') {
+        var aborted = new Promise(function (resolve) {
+          abortListener = function () { resolve({ type: 'aborted' }); };
+          signal.addEventListener('abort', abortListener, { once: true });
+          if (signal.aborted) abortListener();
+        });
+        outcome = await Promise.race([approvalPromise, aborted]);
+        if (abortListener && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', abortListener);
+      } else outcome = await approvalPromise;
+      if ((signal && signal.aborted) || outcome.type === 'aborted') error('CANCELLED', 'The operation was cancelled while awaiting confirmation.');
+      if (outcome.type === 'failure') error('HOST_ERROR', 'The host confirmation callback failed.', { phase: 'approval' });
+      if (outcome.value !== true) error('APPROVAL_REQUIRED', 'The host did not approve this destructive action.');
+      return { operation: operation, revision: capturedRevision, fingerprint: request.fingerprint };
+    }
+    function notifyMutation(kind, changedRevision, changedIds) {
+      var notice = Object.freeze({ kind: kind, revision: changedRevision, eventIds: (changedIds || []).slice() });
+      mutationListeners.slice().forEach(function (listener) {
+        try { listener(notice); } catch (e) { /* host observers cannot break a committed mutation */ }
+      });
     }
     function settingsSnapshot(settings) { return { name: settings.name, desc: settings.desc, includeVtimezone: settings.includeVtimezone, filename: settings.filename }; }
-    function commit(kind, nextEvents, nextSettings, changedIds) {
+    function commit(kind, nextEvents, nextSettings, changedIds, approval) {
       var oldEvents = calendar.events.slice();
       var oldOptions = calendar.options || {};
       var oldOptionRef = oldOptions;
@@ -600,7 +666,13 @@
       var warns = [];
       try {
         if (commitHook) {
-          var result = commitHook({ kind: kind, revision: revision, settings: settingsSnapshot(nextSettings || currentSettings()), eventIds: changedIds.slice() });
+          var result = commitHook({
+            kind: kind,
+            revision: revision,
+            settings: settingsSnapshot(nextSettings || currentSettings()),
+            eventIds: changedIds.slice(),
+            approval: approval ? { operation: approval.operation, revision: approval.revision, fingerprint: approval.fingerprint } : null
+          });
           if (result && typeof result.then === 'function') error('HOST_ASYNC_COMMIT', 'onCommit() must complete synchronously.');
           if (result && result.warnings !== undefined) {
             if (!Array.isArray(result.warnings)) error('HOST_INVALID', 'onCommit().warnings must be an array.');
@@ -626,6 +698,7 @@
         if (e instanceof ActionError) throw e;
         error('HOST_ERROR', 'The host commit callback failed; the calendar mutation was rolled back.', { phase: 'commit' });
       }
+      notifyMutation(kind, revision, changedIds);
       return warns;
     }
     function checkCalendarSize() {
@@ -669,7 +742,13 @@
     handlers.get_calendar = function (args) {
       record(args, 'args', ['revision']); checkRevision(args, false); checkCalendarSize();
       var settings = currentSettings();
-      return { revision: revision, eventCount: calendar.events.length, settings: settingsSnapshot(settings), limits: { maxEvents: MAX_EVENTS, maxImportBytes: MAX_ICS_BYTES } };
+      var result = { revision: revision, eventCount: calendar.events.length, settings: settingsSnapshot(settings), limits: { maxEvents: MAX_EVENTS, maxImportBytes: MAX_ICS_BYTES } };
+      if (runtimeReader) {
+        var runtime = runtimeReader();
+        validateJson(runtime, 'runtime');
+        result.runtime = JSON.parse(JSON.stringify(runtime));
+      }
+      return result;
     };
     handlers.list_events = function (args) {
       record(args, 'args', ['revision', 'offset', 'limit']); checkRevision(args, false); checkCalendarSize(); assertIdsReady();
@@ -678,7 +757,7 @@
       if (!Number.isInteger(offset) || offset < 0) error('INVALID_INPUT', 'offset must be a non-negative integer.');
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) error('INVALID_INPUT', 'limit must be an integer from 1 to ' + MAX_PAGE_SIZE + '.');
       ensureIds(calendar.events);
-      var events = calendar.events.slice(offset, offset + limit).map(function (ev) { return serializeEvent(ev, idFor(ev)); });
+      var events = calendar.events.slice(offset, offset + limit).map(function (ev) { return serializeSummary(ev, idFor(ev)); });
       var next = offset + events.length;
       return { revision: revision, offset: offset, events: events, nextOffset: next < calendar.events.length ? next : null, hasMore: next < calendar.events.length, total: calendar.events.length };
     };
@@ -704,7 +783,7 @@
       var idsNew = candidates.map(function (ev) { var id = makeId(); ids.set(ev, id); return id; });
       var next = calendar.events.concat(candidates);
       var warnings = commit('create_events', next, null, idsNew);
-      var response = { ok: true, revision: revision, created: candidates.map(function (ev, i) { return serializeEvent(ev, idsNew[i]); }), warnings: warnings };
+      var response = { ok: true, revision: revision, created: candidates.map(function (ev, i) { return serializeSummary(ev, idsNew[i]); }), warnings: warnings };
       idempotentStore('create_events', args.idempotencyKey, args, response);
       return response;
     };
@@ -735,7 +814,7 @@
       next[found.index] = candidate;
       ids.set(candidate, args.appId);
       var warnings = commit('update_event', next, null, [args.appId]);
-      return { ok: true, revision: revision, event: serializeEvent(candidate, args.appId), warnings: warnings };
+      return { ok: true, revision: revision, event: serializeSummary(candidate, args.appId), warnings: warnings };
     };
     handlers.remove_events = async function (args, context) {
       record(args, 'args', ['revision', 'appIds'], ['revision', 'appIds']);
@@ -745,11 +824,13 @@
       requested.forEach(function (id) { validateAppId(id); if (seen[id]) error('INVALID_INPUT', 'appIds must not contain duplicates.'); seen[id] = true; });
       ensureIds(calendar.events);
       var targets = requested.map(function (id) { var found = eventById(id); if (!found) error('NOT_FOUND', 'No event has appId ' + id + '.'); return found; });
-      await approve('remove_events', { appIds: requested.slice(), count: requested.length });
+      var removePreview = { count: targets.length, events: targets.map(function (target, index) { return serializeSummary(target.event, requested[index]); }) };
+      var approvalData = targets.map(function (target, index) { return approvalEventData(target.event, requested[index]); });
+      var approval = await approve('remove_events', { count: requested.length }, removePreview, approvalData, context);
       checkSignal(context); checkRevision(args, true);
       var remove = Object.create(null); targets.forEach(function (x) { remove[x.index] = true; });
       var next = calendar.events.filter(function (_, i) { return !remove[i]; });
-      var warnings = commit('remove_events', next, null, requested);
+      var warnings = commit('remove_events', next, null, requested, approval);
       return { ok: true, revision: revision, removedAppIds: requested, removed: requested.length, warnings: warnings };
     };
     handlers.import_ics = async function (args, context) {
@@ -812,11 +893,24 @@
       var candidates = normalized.map(function (ev) { return new ICS.VEvent(optionsFromNormalized(ev)); });
       var replacedCount = args.mode === 'replace' ? calendar.events.length : 0;
       var next = args.mode === 'append' ? calendar.events.concat(candidates) : candidates;
-      if (args.mode === 'replace') await approve('import_ics:replace', { oldEventCount: replacedCount, newEventCount: candidates.length, sourceEventCount: parsedEvents.length });
+      var approval = null;
+      if (args.mode === 'replace') {
+        var oldEvents = calendar.events.map(function (ev) { return serializeSummary(ev, idFor(ev)); });
+        var newEvents = candidates.map(function (ev) { return serializeSummary(ev, null); });
+        var replacePreview = {
+          current: { count: oldEvents.length, events: oldEvents },
+          replacement: { count: newEvents.length, events: newEvents }
+        };
+        var replaceData = {
+          current: calendar.events.map(function (ev) { return approvalEventData(ev, idFor(ev)); }),
+          replacement: candidates.map(function (ev) { return { uid: ev.uid, event: eventToSpec(ev) }; })
+        };
+        approval = await approve('import_ics:replace', { oldEventCount: replacedCount, newEventCount: candidates.length, sourceEventCount: parsedEvents.length }, replacePreview, replaceData, context);
+      }
       checkSignal(context); checkRevision(args, true);
       var addedIds = candidates.map(function (ev) { var id = makeId(); ids.set(ev, id); return id; });
-      var hostWarnings = commit('import_ics:' + args.mode, next, null, addedIds);
-      var response = { ok: true, revision: revision, mode: args.mode, imported: candidates.length, replaced: replacedCount, events: candidates.map(function (ev, i) { return serializeEvent(ev, addedIds[i]); }), warnings: warnings.concat(hostWarnings) };
+      var hostWarnings = commit('import_ics:' + args.mode, next, null, addedIds, approval);
+      var response = { ok: true, revision: revision, mode: args.mode, imported: candidates.length, replaced: replacedCount, events: candidates.map(function (ev, i) { return serializeSummary(ev, addedIds[i]); }), warnings: warnings.concat(hostWarnings) };
       if (args.mode === 'append') idempotentStore('import_ics:append', args.idempotencyKey, args, response);
       else idempotentStore('import_ics:replace', args.idempotencyKey, args, response);
       return response;
@@ -922,6 +1016,16 @@
         exportCache = null;
         lastFingerprint = calendarFingerprint();
       },
+      subscribeMutations: function (listener) {
+        if (typeof listener !== 'function') throw new TypeError('subscribeMutations() requires a function.');
+        mutationListeners.push(listener);
+        var subscribed = true;
+        return function () {
+          if (!subscribed) return;
+          subscribed = false;
+          mutationListeners = mutationListeners.filter(function (item) { return item !== listener; });
+        };
+      },
       runHostMutation: function (kind, mutate, options) {
         if (typeof mutate !== 'function') throw new TypeError('runHostMutation() requires a synchronous mutator.');
         options = options || {};
@@ -949,6 +1053,7 @@
             revision++;
             exportCache = null;
             lastFingerprint = fingerprint;
+            notifyMutation(kind, revision, []);
           }
           return { value: value, revision: revision, changed: changed };
         } catch (e) {
@@ -971,6 +1076,7 @@
         revision++;
         exportCache = null;
         lastFingerprint = calendarFingerprint();
+        notifyMutation('external_mutation', revision, []);
         return revision;
       }
     };

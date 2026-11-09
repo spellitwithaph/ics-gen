@@ -7,12 +7,12 @@
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1420">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: https://static.cloudflareinsights.com; style-src 'self' file:; img-src data:; connect-src https://cloudflareinsights.com; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>ICS Generator v2 — Free iCalendar (.ics) Generator, No Sign-Up</title>
-<meta name="description" content="Create iCalendar (.ics) files free in your browser. No sign-up, no uploads — import into Google Calendar, Outlook & Apple Calendar. 100% client-side.">
+<meta name="description" content="Create iCalendar (.ics) files in your browser. No sign-up or event uploads; optional agent tools can share results with connected agents or model providers.">
 <link rel="canonical" href="https://ics-gen.pages.dev/v2/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="ICS Generator">
 <meta property="og:title" content="ICS Generator v2 — Free iCalendar (.ics) Generator, No Sign-Up">
-<meta property="og:description" content="Create iCalendar (.ics) files free in your browser. No sign-up, no uploads — import into Google Calendar, Outlook & Apple Calendar. 100% client-side.">
+<meta property="og:description" content="Create iCalendar (.ics) files in your browser. No sign-up or event uploads; optional agent tools can share results with connected agents or model providers.">
 <meta property="og:url" content="https://ics-gen.pages.dev/v2/">
 <meta property="og:image" content="https://ics-gen.pages.dev/v2/og-image.png">
 <meta property="og:image:width" content="1200">
@@ -20,7 +20,7 @@
 <meta property="og:image:alt" content="ICS Generator — free client-side iCalendar (.ics) generator">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ICS Generator v2 — Free iCalendar (.ics) Generator, No Sign-Up">
-<meta name="twitter:description" content="Create iCalendar (.ics) files free in your browser. No sign-up, no uploads — import into Google Calendar, Outlook & Apple Calendar.">
+<meta name="twitter:description" content="Create iCalendar (.ics) files in your browser. Optional agent tools can share event results with connected agents or their model providers.">
 <meta name="twitter:image" content="https://ics-gen.pages.dev/v2/og-image.png">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='4' y='8' width='56' height='50' rx='10' fill='%23f7f9fc' stroke='%232563eb' stroke-width='4'/><rect x='4' y='8' width='56' height='16' rx='10' fill='%232563eb'/><rect x='4' y='14' width='56' height='10' fill='%232563eb'/><circle cx='18' cy='16' r='3.5' fill='%23f7f9fc'/><circle cx='46' cy='16' r='3.5' fill='%23f7f9fc'/><text x='32' y='49' font-family='system-ui,sans-serif' font-size='26' font-weight='700' text-anchor='middle' fill='%232563eb'>2</text></svg>">
 <link rel="stylesheet" href="styles.css">
@@ -31,7 +31,7 @@
   "@type": "WebApplication",
   "name": "ICS Generator — Free iCalendar (.ics) Generator",
   "url": "https://ics-gen.pages.dev/v2/",
-  "description": "Free client-side iCalendar (.ics) file generator. Build calendar events in your browser and download a ready-to-import .ics file for Google Calendar, Outlook, or Apple Calendar. Nothing is uploaded.",
+  "description": "Free client-side iCalendar (.ics) file generator. Build calendar events in your browser and download a ready-to-import .ics file. Optional agent tools can share event results with the connected agent or its model provider.",
   "applicationCategory": "UtilityApplication",
   "operatingSystem": "Any (browser)",
   "browserRequirements": "Requires a modern browser (Blob, Intl.DateTimeFormat, Array.from)",
@@ -47,10 +47,10 @@
     "Import existing .ics files by drop, file picker, or pasted text (add or replace)",
     "Optional VTIMEZONE blocks for strict/offline calendar clients",
     "Per-event Google Calendar links and custom download filenames",
-    "Events saved in the browser's localStorage — restored on reload, never uploaded",
+    "Events saved in browser localStorage; optional agent tools can share results with connected agents",
     "RFC 5545 escaping, 75-octet line folding, UTC/TZID timestamps",
     "Time zone picker with type-to-filter and current UTC offsets",
-    "Automatic dark mode; copy or download the .ics — 100% client-side, no uploads"
+    "Automatic dark mode; copy or download the .ics — client-side generation, with optional agent sharing"
   ]
 }
 </script>
@@ -67,7 +67,7 @@
     {
       "@type": "Question",
       "name": "Does ICS Generator upload my event data?",
-      "acceptedAnswer": { "@type": "Answer", "text": "No. The page itself uploads nothing and has no analytics beyond the cookie-free Cloudflare Web Analytics visit counter. Events are saved only in your browser's localStorage, so they survive a reload, and clearing the site's data removes them. The only way your data leaves your device is if you click an outbound link — for example the per-event Google Calendar link, which sends that event's details to Google to prefill its form — or download or share the .ics file yourself." }
+      "acceptedAnswer": { "@type": "Answer", "text": "The page has no event-data upload endpoint; events are saved in your browser's localStorage. If you enable Agent tools, connected agents can read or change the calendar and an agent or its model provider may receive tool results. Data can also leave when you open an outbound calendar link or download/share an .ics file. Disable Agent tools to unregister them." }
     },
     {
       "@type": "Question",
@@ -86,9 +86,19 @@
     <code>.ics</code> file for Google Calendar, Outlook, or Apple Calendar.</p>
     <p class="trust-badge">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="10.5" width="16" height="10.5" rx="2.5"></rect><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"></path></svg>
-      <span>Your events never leave your browser</span>
+      <span>Your calendar stays local unless you share it</span>
     </p>
   </header>
+
+  <section id="agent-tools-panel" class="panel agent-tools-panel" aria-labelledby="agent-tools-heading">
+    <div class="agent-tools-heading-row">
+      <h2 id="agent-tools-heading" tabindex="-1">Agent tools</h2>
+      <button id="agent-tools-retry" class="btn ghost" type="button" hidden>Retry registration</button>
+    </div>
+    <p id="agent-tools-status" class="status-msg" role="status" aria-live="polite">Agent tools are off. Enable them to connect an on-device or browser agent.</p>
+    <label class="agent-tools-toggle"><input id="agent-tools-enabled" type="checkbox"> Enable agent access to this calendar</label>
+    <p id="agent-tools-privacy" class="hint agent-tools-privacy">Calendar processing stays in this browser. If you enable tools, connected agents can read or change your calendar; the agent or its model provider may receive tool results, including event details. Disable access here to unregister the tools.</p>
+  </section>
 
   <main>
     <section class="panel" aria-labelledby="form-heading">
@@ -374,13 +384,11 @@
 
     <details class="faq-item">
       <summary>Does ICS Generator upload my event data?</summary>
-      <p>No. The page itself uploads nothing and has no analytics beyond the
-      cookie-free Cloudflare Web Analytics visit counter. Events are saved only
-      in your browser's localStorage, so they survive a reload, and clearing
-      the site's data removes them. The only way your data leaves your device
-      is if you click an outbound link — for example the per-event Google
-      Calendar link, which sends that event's details to Google to prefill its
-      form — or download or share the .ics file yourself.</p>
+      <p>The page has no event-data upload endpoint; events are saved in your
+      browser's localStorage. If you enable Agent tools, connected agents can
+      read or change the calendar and an agent or its model provider may receive
+      tool results. Data can also leave when you open an outbound calendar link
+      or download/share an .ics file. Disable Agent tools to unregister them.</p>
     </details>
 
     <details class="faq-item">
@@ -399,6 +407,26 @@
   </footer>
 </div>
 
+<div id="agent-confirmation" class="agent-confirmation-layer" role="dialog" aria-modal="true" aria-labelledby="agent-confirmation-heading" aria-describedby="agent-confirmation-summary" tabindex="-1" hidden>
+  <section class="agent-confirmation-card">
+    <h2 id="agent-confirmation-heading">Review calendar change</h2>
+    <p id="agent-confirmation-summary"></p>
+    <div id="agent-confirmation-current" hidden>
+      <h3 id="agent-confirmation-current-heading">Events affected</h3>
+      <ul id="agent-confirmation-current-events" class="agent-confirmation-events"></ul>
+    </div>
+    <div id="agent-confirmation-replacement" hidden>
+      <h3>Events to add</h3>
+      <ul id="agent-confirmation-replacement-events" class="agent-confirmation-events"></ul>
+    </div>
+    <p class="hint">This approval applies only to the reviewed operation and calendar revision.</p>
+    <div class="form-actions agent-confirmation-actions">
+      <button id="agent-confirmation-cancel" class="btn ghost" type="button">Cancel</button>
+      <button id="agent-confirmation-approve" class="btn danger" type="button">Approve this change</button>
+    </div>
+  </section>
+</div>
+
 <div id="undo-toast" class="undo-toast" role="status" hidden>
   <span id="undo-msg"></span>
   <button id="undo-btn" class="btn" type="button">Undo</button>
@@ -407,6 +435,7 @@
 <script src="ics.js"></script>
 <script src="ics-parse.js"></script>
 <script src="calendar-actions.js"></script>
+<script src="webmcp.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

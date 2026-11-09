@@ -7,6 +7,7 @@ var vm = require('vm');
 var icsSource = fs.readFileSync(path.join(__dirname, '..', 'ics.js'), 'utf8');
 var parserSource = fs.readFileSync(path.join(__dirname, '..', 'ics-parse.js'), 'utf8');
 var actionsSource = fs.readFileSync(path.join(__dirname, '..', 'calendar-actions.js'), 'utf8');
+var webmcpSource = fs.readFileSync(path.join(__dirname, '..', 'webmcp.js'), 'utf8');
 var htmlSource = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 var appSource = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 
@@ -22,6 +23,7 @@ function FakeEvent(type, options) {
   this.ctrlKey = !!options.ctrlKey;
   this.metaKey = !!options.metaKey;
   this.shiftKey = !!options.shiftKey;
+  if (options.isTrusted !== undefined) this.isTrusted = !!options.isTrusted;
 }
 FakeEvent.prototype.preventDefault = function () { if (this.cancelable) this.defaultPrevented = true; };
 FakeEvent.prototype.stopPropagation = function () { this._stopped = true; };
@@ -147,6 +149,9 @@ FakeNode.prototype.removeChild = function (node) {
   return node;
 };
 FakeNode.prototype.addEventListener = function (type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); };
+FakeNode.prototype.removeEventListener = function (type, fn) {
+  this.listeners[type] = (this.listeners[type] || []).filter(function (listener) { return listener !== fn; });
+};
 FakeNode.prototype.dispatchEvent = function (event) {
   event.target = event.target || this;
   event.currentTarget = this;
@@ -235,6 +240,9 @@ FakeDocument.prototype.getElementById = function (id) {
 FakeDocument.prototype.querySelector = function (selector) { return this.documentElement.querySelector(selector); };
 FakeDocument.prototype.querySelectorAll = function (selector) { return this.documentElement.querySelectorAll(selector); };
 FakeDocument.prototype.addEventListener = function (type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); };
+FakeDocument.prototype.removeEventListener = function (type, fn) {
+  this.listeners[type] = (this.listeners[type] || []).filter(function (listener) { return listener !== fn; });
+};
 FakeDocument.prototype.execCommand = function () { return false; };
 
 function parseHtml(document, html) {
@@ -280,22 +288,68 @@ function makeStorage(initial) {
   };
 }
 
-function createApp(storage, adapter) {
+function createModelContext(options) {
+  options = options || {};
+  var tools = new Map();
+  var registrations = [];
+  var callCount = 0;
+  var context = {
+    tools: tools,
+    registrations: registrations,
+    registerTool: function (definition, registrationOptions) {
+      callCount++;
+      registrations.push({ name: definition.name, definition: definition, options: registrationOptions });
+      if (options.throwAt === callCount) throw new Error('synthetic synchronous registration failure');
+      if (options.rejectAt === callCount) return Promise.reject(new Error('synthetic asynchronous registration failure'));
+      if (!registrationOptions || !registrationOptions.signal) throw new Error('registration AbortSignal was not supplied');
+      if (registrationOptions.signal.aborted) throw new Error('registration was already aborted');
+      tools.set(definition.name, definition);
+      var signal = registrationOptions.signal;
+      var remove = function () { if (tools.get(definition.name) === definition) tools.delete(definition.name); };
+      signal.addEventListener('abort', remove, { once: true });
+      return Promise.resolve();
+    },
+    getTools: function () {
+      if (options.failGetTools) return Promise.reject(new Error('synthetic discovery failure'));
+      return Promise.resolve(Array.from(tools.values()).map(function (definition) {
+        return { name: definition.name, description: definition.description, inputSchema: definition.inputSchema, annotations: definition.annotations, origin: 'https://calendar.test' };
+      }));
+    },
+    executeTool: function (tool, args, executeOptions) {
+      var name = typeof tool === 'string' ? tool : tool && tool.name;
+      var definition = tools.get(name);
+      if (!definition) return Promise.reject(new Error('tool not registered: ' + name));
+      return definition.execute(args, executeOptions || {});
+    }
+  };
+  return context;
+}
+
+function createApp(storage, adapter, modelContext) {
   var document = new FakeDocument();
   parseHtml(document, htmlSource);
   var timers = Object.create(null), timerSeq = 0;
+  var windowListeners = Object.create(null);
+  document.modelContext = modelContext || null;
   var window = {
     document: document,
+    AbortController: AbortController,
     isSecureContext: false,
     matchMedia: function () { return { matches: false }; },
-    addEventListener: function () {},
-    IcsWebMcp: adapter ? { connect: function (connection) { adapter(connection); } } : null
+    addEventListener: function (type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
+    removeEventListener: function (type, fn) { windowListeners[type] = (windowListeners[type] || []).filter(function (listener) { return listener !== fn; }); },
+    dispatchEvent: function (event) {
+      event.target = event.target || window;
+      event.currentTarget = window;
+      (windowListeners[event.type] || []).slice().forEach(function (fn) { fn.call(window, event); });
+      return !event.defaultPrevented;
+    }
   };
   document.defaultView = window;
   var context = {
     window: window, document: document,
     navigator: { clipboard: null }, localStorage: storage,
-    Event: FakeEvent, URL: URL,
+    Event: FakeEvent, URL: URL, AbortController: AbortController,
     console: console,
     setTimeout: function (fn) { var id = ++timerSeq; timers[id] = fn; return id; },
     clearTimeout: function (id) { delete timers[id]; },
@@ -308,12 +362,23 @@ function createApp(storage, adapter) {
   context.IcsGenerator = window.IcsGenerator;
   vm.runInNewContext(actionsSource, context, { filename: 'v2/calendar-actions.js' });
   context.IcsCalendarActions = window.IcsCalendarActions;
+  vm.runInNewContext(webmcpSource, context, { filename: 'v2/webmcp.js' });
+  var adapterApi = window.IcsWebMcp;
+  if (adapter) {
+    var actualConnect = adapterApi.connect;
+    adapterApi.connect = function (connection) {
+      adapter(connection);
+      return actualConnect(connection);
+    };
+  }
   vm.runInNewContext(appSource, context, { filename: 'v2/app.js' });
   return {
     window: window,
     document: document,
     storage: storage,
     timers: timers,
+    modelContext: modelContext || null,
+    adapter: adapterApi,
     toVm: function (value) {
       var json = JSON.stringify(value);
       return vm.runInNewContext('JSON.parse(' + JSON.stringify(json) + ')', context);
@@ -321,4 +386,4 @@ function createApp(storage, adapter) {
   };
 }
 
-module.exports = { createApp: createApp, makeStorage: makeStorage, FakeEvent: FakeEvent };
+module.exports = { createApp: createApp, createModelContext: createModelContext, makeStorage: makeStorage, FakeEvent: FakeEvent };

@@ -10,7 +10,8 @@ function harness(options) {
   var calendar = options.calendar || new ICS.Calendar({ name: 'Action test', desc: 'Description' });
   var service = Actions.create({
     calendar: calendar, revision: options.revision, getSettings: options.getSettings,
-    onCommit: options.onCommit, authorizeDestructive: options.authorizeDestructive
+    onCommit: options.onCommit, authorizeDestructive: options.authorizeDestructive,
+    getRuntimeMetadata: options.getRuntimeMetadata
   });
   return { calendar: calendar, service: service };
 }
@@ -167,6 +168,48 @@ test('approval is tied to the reviewed revision and cancellation prevents commit
   var abort = harness();
   errorCode(await abort.service.create_events(addArgs(0, [event('B')], 'create-key-0004'), { signal: { aborted: true } }), 'CANCELLED');
   assert.eq(abort.calendar.events.length, 0);
+});
+
+test('approval requests carry immutable event previews, fingerprints, and abortable signals', async function () {
+  var request = null, finishApproval;
+  var h = harness({ authorizeDestructive: function (value) {
+    request = value;
+    return new Promise(function (resolve) { finishApproval = resolve; });
+  } });
+  var created = await h.service.create_events(addArgs(0, [event('Review target')]));
+  var controller = new AbortController();
+  var removal = h.service.remove_events({ revision: 1, appIds: [created.created[0].appId] }, { signal: controller.signal });
+  await Promise.resolve();
+  assert.eq(request.operation, 'remove_events');
+  assert.eq(request.revision, 1);
+  assert.eq(request.signal, controller.signal);
+  assert.match(request.fingerprint, /^approval-1-[0-9a-f]{16}$/);
+  assert.eq(Object.isFrozen(request), true);
+  assert.eq(Object.isFrozen(request.preview), true);
+  assert.eq(Object.isFrozen(request.preview.events[0]), true);
+  assert.eq(request.preview.events[0].title, 'Review target');
+  assert.eq(typeof request.preview.events[0].start, 'string');
+  controller.abort();
+  errorCode(await removal, 'CANCELLED');
+  finishApproval(true);
+  assert.eq(h.calendar.events.length, 1);
+});
+
+test('list and mutation summaries stay concise while get_event returns full details', async function () {
+  var h = harness({ getRuntimeMetadata: function () { return { storage: { supported: true, locked: false }, deviceTimeZone: 'UTC' }; } });
+  var created = await h.service.create_events(addArgs(0, [Object.assign(event('Summary'), {
+    description: 'long detail '.repeat(500), attendees: [{ email: 'guest@example.com', name: 'Guest' }]
+  })]));
+  assert.eq(created.created[0].description, undefined);
+  var listed = await h.service.list_events({});
+  assert.eq(listed.events[0].description, undefined);
+  assert.eq(listed.events[0].attendees, undefined);
+  assert.eq(listed.events[0].appId, created.created[0].appId);
+  var full = await h.service.get_event({ appId: created.created[0].appId });
+  assert.includes(full.event.description, 'long detail');
+  var calendar = await h.service.get_calendar({});
+  assert.eq(calendar.runtime.storage.supported, true);
+  assert.eq(calendar.runtime.deviceTimeZone, 'UTC');
 });
 
 test('identity hooks preserve IDs through replacement, undo, restore, and human-mutation revisions', async function () {

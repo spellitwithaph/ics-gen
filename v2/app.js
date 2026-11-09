@@ -2191,6 +2191,21 @@
       filename: committedDownloadFilename
     };
   }
+  function getActionRuntimeMetadata() {
+    var deviceTimeZone = null;
+    try { deviceTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) { /* optional host metadata */ }
+    var modelContext = document.modelContext;
+    return {
+      deviceTimeZone: deviceTimeZone,
+      storage: {
+        supported: storageSupported === true,
+        blocked: persistenceWarnings.length > 0,
+        locked: storageLocked
+      },
+      webmcpSupported: !!(modelContext && typeof modelContext.registerTool === 'function'),
+      persistenceWarnings: persistenceWarnings.map(function (item) { return item.message; })
+    };
+  }
   $('calendar-name').addEventListener('input', function () {
     if (calendarNameTimer) clearTimeout(calendarNameTimer);
     calendarNameTimer = setTimeout(function () {
@@ -2684,9 +2699,16 @@
    * can never overwrite data this version could not fully read. An explicit
    * event-list mutation expresses intent to move on and clears the lock. */
   var storageLocked = false;
+  var storageSupported = null;
+  var persistenceWarnings = [];
 
   function unlockStorage() { storageLocked = false; }
   var SAVE_BLOCKED_MSG = "This browser blocks saving — events won't survive a reload.";
+  function setPersistenceWarning(key, message) {
+    persistenceWarnings = persistenceWarnings.filter(function (item) { return item.key !== key; });
+    if (message) persistenceWarnings.push({ key: key, message: String(message).slice(0, 300) });
+    if (persistenceWarnings.length > 10) persistenceWarnings.shift();
+  }
 
   /* The save warning has its own persistent element (not #status-msg) so a
    * later action status can never hide a browser that refuses to store. */
@@ -2694,10 +2716,12 @@
     var el = $('save-warning');
     el.textContent = SAVE_BLOCKED_MSG;
     el.hidden = false;
+    setPersistenceWarning('events', SAVE_BLOCKED_MSG);
   }
 
   function hideSaveWarning() {
     $('save-warning').hidden = true;
+    setPersistenceWarning('events', null);
   }
 
   /* The VTIMEZONE preference is stored in its own key: the v3 events envelope
@@ -2706,7 +2730,11 @@
 
   function loadVtimezonePref() {
     var on = false;
-    try { on = localStorage.getItem(VTIMEZONE_KEY) === '1'; } catch (e) { on = false; }
+    try { on = localStorage.getItem(VTIMEZONE_KEY) === '1'; }
+    catch (e) {
+      storageSupported = false;
+      setPersistenceWarning('vtimezone', 'The VTIMEZONE preference could not be read in this browser.');
+    }
     cal.includeVtimezone = on;
     $('vtimezone-toggle').checked = on;
   }
@@ -2714,8 +2742,15 @@
   function saveVtimezonePref() {
     try {
       localStorage.setItem(VTIMEZONE_KEY, cal.includeVtimezone ? '1' : '0');
+      storageSupported = true;
+      setPersistenceWarning('vtimezone', null);
       return null;
-    } catch (e) { return 'The VTIMEZONE preference could not be saved in this browser.'; }
+    } catch (e) {
+      var warning = 'The VTIMEZONE preference could not be saved in this browser.';
+      setPersistenceWarning('vtimezone', warning);
+      if (storageSupported === null) storageSupported = false;
+      return warning;
+    }
   }
 
   $('vtimezone-toggle').addEventListener('change', function () {
@@ -2772,17 +2807,171 @@
           return { options: options, uid: ev.uid, appId: appIds[index] };
         })
       }));
+      storageSupported = true;
       hideSaveWarning();
       return null;
     } catch (e) {
       /* quota/security error — keep the warning visible until a save works */
+      if (storageSupported === null) storageSupported = false;
       showSaveWarning();
       return SAVE_BLOCKED_MSG;
     }
   }
 
+  var pendingDestructiveApproval = null;
+  var approvedUndoSnapshot = null;
+  var approvedUndoTimer = null;
+  var unsubscribeActionMutations = null;
+
+  function clearApprovedUndoSnapshot() {
+    if (approvedUndoTimer) { clearTimeout(approvedUndoTimer); approvedUndoTimer = null; }
+    approvedUndoSnapshot = null;
+  }
+
+  function formatApprovalEvent(item) {
+    var when = item.allDay ? String(item.start || '') : String(item.start || '').replace('T', ' ').replace(/\.000Z$/, 'Z');
+    if (item.end) when += ' – ' + String(item.end).replace('T', ' ').replace(/\.000Z$/, 'Z');
+    if (item.timezone) when += ' (' + item.timezone + ')';
+    return String(item.title || 'Untitled event') + ' — ' + when;
+  }
+
+  function fillApprovalList(list, events) {
+    list.textContent = '';
+    (Array.isArray(events) ? events : []).forEach(function (item) {
+      var li = document.createElement('li');
+      li.textContent = formatApprovalEvent(item);
+      list.appendChild(li);
+    });
+  }
+
+  function closeApprovalDialog(pending) {
+    if (!pending || pendingDestructiveApproval !== pending) return;
+    pendingDestructiveApproval = null;
+    if (pending.abortListener && pending.request.signal && typeof pending.request.signal.removeEventListener === 'function') {
+      pending.request.signal.removeEventListener('abort', pending.abortListener);
+    }
+    if (pending.expiryTimer) { clearTimeout(pending.expiryTimer); pending.expiryTimer = null; }
+    $('agent-confirmation').hidden = true;
+    $('agent-confirmation-current').hidden = true;
+    $('agent-confirmation-replacement').hidden = true;
+    $('agent-confirmation-current-events').textContent = '';
+    $('agent-confirmation-replacement-events').textContent = '';
+    var wrap = document.querySelector('.wrap');
+    if (wrap) {
+      wrap.inert = !!pending.previousInert;
+      if (pending.previousAriaHidden == null) wrap.removeAttribute('aria-hidden');
+      else wrap.setAttribute('aria-hidden', pending.previousAriaHidden);
+    }
+    document.removeEventListener('keydown', pending.keyListener, true);
+    if (pending.previousFocus && pending.previousFocus.isConnected && typeof pending.previousFocus.focus === 'function') pending.previousFocus.focus();
+    else $('agent-tools-enabled').focus();
+  }
+
+  function settleApproval(pending, accepted, reason) {
+    if (!pending || pendingDestructiveApproval !== pending) return;
+    if (accepted && (Date.now() > pending.expiresAt || actions.getRevision() !== pending.request.revision ||
+        (pending.request.signal && pending.request.signal.aborted))) {
+      accepted = false;
+      reason = 'The calendar changed before approval could be applied. Review the latest calendar and try again.';
+    }
+    if (accepted) {
+      clearApprovedUndoSnapshot();
+      approvedUndoSnapshot = {
+        fingerprint: pending.request.fingerprint,
+        operation: pending.request.operation,
+        revision: pending.request.revision,
+        events: pending.snapshot.slice()
+      };
+      approvedUndoTimer = setTimeout(clearApprovedUndoSnapshot, 30000);
+    }
+    closeApprovalDialog(pending);
+    pending.resolve(accepted === true);
+    if (!accepted && reason && reason !== 'cancelled') setStatus(reason, true);
+  }
+
+  function requestDestructiveApproval(request) {
+    if (!request || (request.operation !== 'remove_events' && request.operation !== 'import_ics:replace')) return Promise.resolve(false);
+    if (pendingDestructiveApproval) return Promise.resolve(false);
+    if (request.signal && request.signal.aborted) return Promise.resolve(false);
+    if (actions.getRevision() !== request.revision) return Promise.resolve(false);
+
+    var current = request.operation === 'remove_events'
+      ? { events: request.preview && request.preview.events || [], heading: 'Events to remove' }
+      : { events: request.preview && request.preview.current && request.preview.current.events || [], heading: 'Events that will be replaced' };
+    var replacement = request.operation === 'import_ics:replace'
+      ? request.preview && request.preview.replacement && request.preview.replacement.events || [] : [];
+    var previousFocus = document.activeElement;
+    var wrap = document.querySelector('.wrap');
+    var pending;
+    var promise = new Promise(function (resolve) {
+      pending = {
+        request: request,
+        snapshot: cal.events.slice(),
+        resolve: resolve,
+        previousFocus: previousFocus,
+        previousInert: wrap ? !!wrap.inert : false,
+        previousAriaHidden: wrap ? wrap.getAttribute('aria-hidden') : null,
+        abortListener: null,
+        keyListener: null,
+        expiresAt: Date.now() + 120000,
+        expiryTimer: null
+      };
+    });
+    pendingDestructiveApproval = pending;
+    pending.expiryTimer = setTimeout(function () { settleApproval(pending, false, 'Approval expired. Run the tool again to review the current calendar.'); }, 120000);
+    $('agent-confirmation-current-heading').textContent = current.heading;
+    $('agent-confirmation-summary').textContent = request.operation === 'remove_events'
+      ? 'Remove ' + current.events.length + ' selected event(s) from the calendar?'
+      : 'Replace ' + (request.preview && request.preview.current ? request.preview.current.count : current.events.length) +
+        ' current event(s) with ' + replacement.length + ' imported event(s)?';
+    fillApprovalList($('agent-confirmation-current-events'), current.events);
+    fillApprovalList($('agent-confirmation-replacement-events'), replacement);
+    $('agent-confirmation-current').hidden = current.events.length === 0;
+    $('agent-confirmation-replacement').hidden = replacement.length === 0;
+    $('agent-confirmation').hidden = false;
+    if (wrap) { wrap.inert = true; wrap.setAttribute('aria-hidden', 'true'); }
+    pending.keyListener = function (event) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        settleApproval(pending, false, 'Approval cancelled.');
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        var cancel = $('agent-confirmation-cancel');
+        var approve = $('agent-confirmation-approve');
+        (document.activeElement === cancel ? approve : cancel).focus();
+      }
+    };
+    document.addEventListener('keydown', pending.keyListener, true);
+    pending.abortListener = function () { settleApproval(pending, false, 'cancelled'); };
+    if (request.signal && typeof request.signal.addEventListener === 'function') {
+      request.signal.addEventListener('abort', pending.abortListener, { once: true });
+    }
+    $('agent-confirmation-cancel').focus();
+    return promise;
+  }
+
+  $('agent-confirmation-cancel').addEventListener('click', function (event) {
+    if (event.isTrusted === false) return;
+    settleApproval(pendingDestructiveApproval, false, 'Approval cancelled.');
+  });
+  $('agent-confirmation-approve').addEventListener('click', function (event) {
+    if (event.isTrusted === false) {
+      setStatus('Approval requires a direct user click.', true);
+      return;
+    }
+    settleApproval(pendingDestructiveApproval, true);
+  });
+
   function handleActionCommit(change) {
     var warnings = [];
+    var undoSnapshot = null;
+    if (change.approval && approvedUndoSnapshot &&
+        change.approval.fingerprint === approvedUndoSnapshot.fingerprint &&
+        change.approval.revision === approvedUndoSnapshot.revision &&
+        change.approval.operation === approvedUndoSnapshot.operation) {
+      undoSnapshot = approvedUndoSnapshot;
+      clearApprovedUndoSnapshot();
+    }
     var isEventMutation = change.kind === 'create_events' || change.kind === 'update_event' ||
       change.kind === 'remove_events' || change.kind.indexOf('import_ics:') === 0;
     if (isEventMutation) unlockStorage();
@@ -2801,7 +2990,16 @@
     /* An older human Undo snapshot must never overwrite a newer tool commit. */
     dismissUndoToast();
     if (saveWarning) warnings.push(saveWarning);
-    setStatus(warnings.length ? warnings[0] : 'Calendar updated by connected tools.', warnings.length > 0);
+    var status = 'Calendar updated by connected tools.';
+    if (undoSnapshot && change.kind === 'remove_events') status = 'A connected agent removed ' + change.eventIds.length + ' event(s). Undo is available.';
+    if (undoSnapshot && change.kind === 'import_ics:replace') status = 'A connected agent replaced ' + undoSnapshot.events.length + ' event(s). Undo is available.';
+    setStatus(warnings.length ? warnings[0] : status, warnings.length > 0);
+    if (undoSnapshot) {
+      var undoMessage = change.kind === 'remove_events'
+        ? 'Removed ' + change.eventIds.length + ' event(s) by connected agent.'
+        : 'Replaced ' + undoSnapshot.events.length + ' event(s) by connected agent.';
+      showUndoToast(undoMessage, function () { cal.events = undoSnapshot.events.slice(); }, $('agent-tools-status'));
+    }
     return { warnings: warnings };
   }
 
@@ -2814,7 +3012,13 @@
     var raw;
     try {
       raw = localStorage.getItem(STORAGE_KEY);
-    } catch (e) { return { restored: 0, saved: 0, failed: false, unreadable: false }; }
+      storageSupported = true;
+    } catch (e) {
+      storageSupported = false;
+      setPersistenceWarning('events', SAVE_BLOCKED_MSG);
+      showSaveWarning();
+      return { restored: 0, saved: 0, failed: false, unreadable: false };
+    }
     if (!raw) return { restored: 0, saved: 0, failed: false, unreadable: false };
 
     var data;
@@ -2907,6 +3111,7 @@
   actions = IcsCalendarActions.create({
     calendar: cal,
     getSettings: getActionSettings,
+    getRuntimeMetadata: getActionRuntimeMetadata,
     onCommit: handleActionCommit,
     authorizeDestructive: function (request) {
       return destructiveApprovalHandler ? destructiveApprovalHandler(request) : false;
@@ -2924,6 +3129,12 @@
     return generatedId;
   });
   actions.importIdentities(identityIds);
+  unsubscribeActionMutations = actions.subscribeMutations(function (mutation) {
+    if (pendingDestructiveApproval && mutation.revision !== pendingDestructiveApproval.request.revision) {
+      settleApproval(pendingDestructiveApproval, false, 'The calendar changed while approval was pending. Review the new state before trying again.');
+    }
+    if (approvedUndoSnapshot && mutation.revision !== approvedUndoSnapshot.revision + 1) clearApprovedUndoSnapshot();
+  });
   render();
   if (restoreUnreadable) {
     setStatus('Saved events could not be restored — they were left untouched in storage.', true);
@@ -2944,8 +3155,13 @@
         actions: actions,
         host: {
           getSettings: getActionSettings,
+          getRuntimeMetadata: getActionRuntimeMetadata,
           flushPendingMetadata: flushMetadataTimers,
           setStatus: setStatus,
+          requestDestructiveApproval: requestDestructiveApproval,
+          cancelPendingApproval: function () {
+            if (pendingDestructiveApproval) settleApproval(pendingDestructiveApproval, false, 'cancelled');
+          },
           setDestructiveApprovalHandler: function (handler) {
             destructiveApprovalHandler = typeof handler === 'function' ? handler : null;
           }
