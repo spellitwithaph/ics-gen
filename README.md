@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs in the browser** — bu
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T21:41:20Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T21:44:39Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -32,7 +32,7 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   confirm dialogs. Escape only dismisses the toast (no undo); Ctrl/Cmd+Z
   triggers the undo only while the toast is visible and focus is not inside an
   editable control.
-- **Shared calendar actions (milestone 1)** — `v2/calendar-actions.js` is a
+- **Shared calendar actions** — `v2/calendar-actions.js` is a
   zero-dependency browser/Node service exposing validated read, create, patch,
   remove, ICS import/export, and calendar-option operations over the shared
   `IcsGenerator.Calendar`. It uses stable opaque app IDs separate from ICS UIDs,
@@ -40,16 +40,15 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   idempotency, bounded pagination/export chunks, and a fail-closed host approval
   callback for removals/replacements; destructive actions stay fail-closed until
   a trusted host UI approves the exact operation and revision.
-- **Shared UI/action lifecycle (milestone 2)** — `v2/app.js` creates the shared
+- **Shared UI/action lifecycle** — `v2/app.js` creates the shared
   service after restore; human add/edit/duplicate/remove/clear/sample/import/
   undo and toolbar-setting changes use `actions.runHostMutation` to synchronize
   revisions, rendering, status, and persistence. Edits transfer opaque IDs
   without changing the ICS UID, stale edit drafts are retained, and newer tool
   commits dismiss older Undo snapshots. An optional
   `IcsWebMcp.connect({actions, host})` seam is invoked
-  after initialization; this is the seam consumed by the milestone-3 adapter,
-  not a claim that every browser supports WebMCP.
-- **Imperative WebMCP adapter (milestone 3)** — `v2/webmcp.js` feature-detects
+  after initialization; browser support is feature-detected.
+- **Imperative WebMCP adapter** — `v2/webmcp.js` feature-detects
   only `document.modelContext`, registers exactly nine strict-schema tools, and
   cleans registrations up on disable, disconnect, or page lifecycle changes.
   Access starts off. The panel explains agent/provider data sharing. Remove and
@@ -89,8 +88,8 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   controls still live on that panel), and an invite-style card at the top of
   the list panel summarizing the next event (the earliest one).
 
-The v2 libraries and shared action service ship with the repo's zero-dependency
-Node test suite: 186 passing tests covering generator/parser behavior plus
+The v2 libraries, shared actions, and app/adapter integration ship with the
+repo's zero-dependency Node test suite: 186 passing tests covering generator/parser behavior plus
 validated calendar actions (atomic batches, duplicate UIDs, stable IDs, stale
 revisions, retries, strict dates and DST folds/gaps, advanced patch preservation,
 import limits/warnings, cancellation, host failures, and bounded ICS export).
@@ -99,6 +98,15 @@ Run it from the repo root:
 ```bash
 node v2/tests/run.js
 ```
+
+### Using v2 with agents
+
+See **[the WebMCP usage and testing guide](v2/WEBMCP.md)** for tool contracts,
+privacy/approval behavior, browser setup, native agent-browser and Chrome DevTools
+MCP testing, and natural-language acceptance scenarios. Agent access is opt-in
+and starts off on every load. The automated Node integration harness uses a mock
+DOM/API; native browser evidence is recorded separately in
+[`v2/WEBMCP-PLAN.md`](v2/WEBMCP-PLAN.md).
 
 The Quick start, API reference, and remaining sections below describe the v1
 demo at the repo root unless marked otherwise.
