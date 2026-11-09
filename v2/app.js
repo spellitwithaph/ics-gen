@@ -14,6 +14,15 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var cal = new IcsGenerator.Calendar({ name: 'My Events' });
+  var actions = null; /* initialized after restore; kept private to this closure */
+  var committedDownloadFilename = $('download-filename').value;
+  var destructiveApprovalHandler = null; /* fail closed until the later adapter wires real UI approval */
+
+  function runCalendarMutation(kind, mutate, options) {
+    if (!actions) return mutate();
+    var result = actions.runHostMutation(kind, mutate, options);
+    return result.value;
+  }
 
   /* Hard ceiling on the list. Every growth point (form submit, duplicate,
    * import) checks it and restore applies it, so the cap can never be evaded
@@ -1656,7 +1665,9 @@
           }
           /* This mutation supersedes any pending undo: drop it without
            * restoring so a later Undo cannot wipe the duplicate. */
-          cal.addEvent(cloneEventOptions(ev.options));
+          runCalendarMutation('human_duplicate', function () {
+            cal.addEvent(cloneEventOptions(ev.options));
+          });
           unlockStorage();
           dismissUndoToast();
           render();
@@ -1677,9 +1688,12 @@
         del.className = 'btn ghost';
         del.textContent = 'Remove';
         del.addEventListener('click', function () {
-          var removed = cal.events[i];
+          var removed;
           var removedIndex = i;
-          cal.removeEvent(removedIndex);
+          runCalendarMutation('human_remove', function () {
+            removed = cal.events[removedIndex];
+            cal.removeEvent(removedIndex);
+          });
           unlockStorage();
           render();
           showUndoToast('Removed "' + removed.options.title + '".', function () {
@@ -1716,7 +1730,7 @@
      * open state; index.html ships the box collapsed behind the "View code"
      * summary and the visitor can expand it at will. */
 
-    saveEvents();
+    return saveEvents();
   }
 
   /* ---------- edit mode ---------- */
@@ -1759,6 +1773,7 @@
    * open. `editingKept` remembers the parts of the original the simple form
    * cannot represent so a no-change update does not destroy them. */
   var editingEvent = null;
+  var editingAppId = null;
   var editingKept = { rrule: null, alarms: null };
 
   /* The parts of `ev` the form cannot represent and must therefore be carried
@@ -1801,6 +1816,7 @@
     var ev = cal.events[index];
     if (!ev) return;
     editingEvent = ev;
+    editingAppId = actions.getEventId(ev);
     populateForm(ev.options);
     editingKept = keptFromEvent(ev);
     updateKeptHint();
@@ -1813,6 +1829,7 @@
 
   function exitEditMode() {
     editingEvent = null;
+    editingAppId = null;
     editingKept = { rrule: null, alarms: null };
     updateKeptHint();
     $('form-heading').textContent = 'New event';
@@ -1926,7 +1943,7 @@
     dismissUndoToast();
     var result;
     try {
-      result = action.undo();
+      result = runCalendarMutation('human_undo', function () { return action.undo(); });
     } catch (e) {
       setStatus('Could not undo that action.', true);
       return;
@@ -2046,6 +2063,7 @@
     var ev = snap && snap.editingEvent;
     if (!ev || cal.events.indexOf(ev) === -1) { exitEditMode(); return; }
     editingEvent = ev;
+    editingAppId = actions.getEventId(ev);
     editingKept = snap.editingKept || { rrule: null, alarms: null };
     $('form-heading').textContent = 'Edit event';
     $('add-btn').textContent = 'Update event';
@@ -2066,19 +2084,13 @@
       if (editingEvent !== null) {
         var index = cal.events.indexOf(editingEvent);
         var updated;
+        if (index !== -1 && editingAppId && actions.getEventId(cal.events[index]) !== editingAppId) index = -1;
         if (index === -1) {
-          /* The edited event was removed while the form was open — keep the
-           * visitor's work by adding it as a new event instead. */
-          if (cal.events.length >= MAX_EVENTS) {
-            setStatus('The list is full (' + MAX_EVENTS + ' events). Remove one first.', true);
-            return;
-          }
-          updated = cal.addEvent(opts);
-          unlockStorage();
-          dismissUndoToast();
-          exitEditMode();
-          render();
-          setStatus('The event being edited was removed — added as a new event instead.');
+          /* A different commit replaced or removed this edit target. Keep the
+           * draft; never turn stale Update into Add or overwrite a replacement.
+           * Cancel leaves the draft available for an explicit Add. */
+          setStatus('This event changed while you were editing. Your draft is retained; cancel, then reopen the current event or add the draft explicitly.', true);
+          return;
         } else {
           /* Carry through the parts the simple form cannot represent unless the
            * visitor actively chose a new value for that control. */
@@ -2088,7 +2100,12 @@
           if (opts.alarms == null && editingKept.alarms && reminderRows().length === 0) {
             opts.alarms = editingKept.alarms.map(copyPlain);
           }
-          updated = cal.updateEvent(index, opts);
+          var previousEvent = editingEvent;
+          updated = runCalendarMutation('human_edit', function () {
+            var replacement = cal.updateEvent(index, opts);
+            actions.transferIdentity(previousEvent, replacement);
+            return replacement;
+          });
           unlockStorage();
           dismissUndoToast();
           exitEditMode();
@@ -2104,7 +2121,7 @@
         return;
       }
 
-      var ev = cal.addEvent(opts);
+      var ev = runCalendarMutation('human_add', function () { return cal.addEvent(opts); });
       unlockStorage();
       dismissUndoToast();
       /* quick-entry flow: roll the form forward to the next slot */
@@ -2145,9 +2162,34 @@
   /* Every keystroke would rebuild the list, preview and (when unlocked) the
    * save, so the input handler is debounced; change/blur flushes immediately. */
   var calendarNameTimer = null;
+  var downloadFilenameTimer = null;
   function commitCalendarName() {
-    syncCalendarName();
+    var name = $('calendar-name').value.trim();
+    if (name === (cal.options.name || '')) return;
+    runCalendarMutation('human_calendar_name', function () { cal.options.name = name; });
     render();
+  }
+  function commitDownloadFilename() {
+    var value = $('download-filename').value;
+    if (value === committedDownloadFilename) return;
+    runCalendarMutation('human_download_filename', function () {
+      committedDownloadFilename = value;
+    }, { force: true });
+    saveEvents();
+  }
+  function flushMetadataTimers() {
+    if (calendarNameTimer) { clearTimeout(calendarNameTimer); calendarNameTimer = null; }
+    if (downloadFilenameTimer) { clearTimeout(downloadFilenameTimer); downloadFilenameTimer = null; }
+    commitCalendarName();
+    commitDownloadFilename();
+  }
+  function getActionSettings() {
+    return {
+      name: typeof cal.options.name === 'string' ? cal.options.name : '',
+      desc: typeof cal.options.desc === 'string' ? cal.options.desc : '',
+      includeVtimezone: !!cal.includeVtimezone,
+      filename: committedDownloadFilename
+    };
   }
   $('calendar-name').addEventListener('input', function () {
     if (calendarNameTimer) clearTimeout(calendarNameTimer);
@@ -2160,10 +2202,20 @@
     if (calendarNameTimer) { clearTimeout(calendarNameTimer); calendarNameTimer = null; }
     commitCalendarName();
   });
-  $('download-filename').addEventListener('input', saveEvents);
-  $('download-filename').addEventListener('change', saveEvents);
+  $('download-filename').addEventListener('input', function () {
+    if (downloadFilenameTimer) clearTimeout(downloadFilenameTimer);
+    downloadFilenameTimer = setTimeout(function () {
+      downloadFilenameTimer = null;
+      commitDownloadFilename();
+    }, 300);
+  });
+  $('download-filename').addEventListener('change', function () {
+    if (downloadFilenameTimer) { clearTimeout(downloadFilenameTimer); downloadFilenameTimer = null; }
+    commitDownloadFilename();
+  });
 
   $('download-btn').addEventListener('click', function () {
+    flushMetadataTimers();
     /* Strip a typed .ics suffix before slugifying so 'invite.ics' does not
      * become 'invite-ics.ics'. */
     var raw = $('download-filename').value.trim();
@@ -2251,14 +2303,14 @@
 
   $('clear-btn').addEventListener('click', function () {
     if (!cal.events.length) {
-      cal.clear();
+      runCalendarMutation('human_clear', function () { cal.clear(); }, { force: true });
       unlockStorage();
       render();
       setStatus('Cleared.');
       return;
     }
     var snapshot = cal.events.slice();
-    cal.clear();
+    runCalendarMutation('human_clear', function () { cal.clear(); });
     unlockStorage();
     render();
     setStatus('Cleared.');
@@ -2280,8 +2332,9 @@
      * The snapshot above already carries the edit context for Undo. */
     exitEditMode();
 
-    cal.clear();
-    unlockStorage();
+    var designReview;
+    runCalendarMutation('human_samples', function () {
+      cal.clear();
 
     /* 1. recurring standup — remind 10 min before (number trigger) */
     cal.addEvent({
@@ -2310,7 +2363,7 @@
 
     /* 3. one-off with attendees — remind 2 hours before; kept in a variable so
      *    it can also be loaded into the form (it exercises the most fields). */
-    var designReview = {
+    designReview = {
       title: 'Design review',
       start: nextWeekday(3, 14, 0),
       durationMinutes: 60,
@@ -2325,6 +2378,8 @@
       alarms: [{ trigger: '-PT2H' }]
     };
     cal.addEvent(designReview);
+    });
+    unlockStorage();
 
     render();
     /* Show the richest sample in the form so the .ics ↔ fields mapping is visible. */
@@ -2450,52 +2505,43 @@
      * overwrite it, so a rolled-back replace and its undo can put it back. */
     var previousCalendarName = { value: $('calendar-name').value, name: cal.options.name };
 
-    /* An imported calendar name fills the input only while it still shows the
-     * built-in default; blank or whitespace names are intentional and stay
-     * untouched, so a customized name is never overwritten either. */
+    /* Imported calendar metadata fills only the untouched built-in default. */
     var importedName = result.calendar && typeof result.calendar.name === 'string'
       ? result.calendar.name.trim() : '';
-    if (importedName) {
-      var currentName = $('calendar-name').value.trim();
-      if (currentName === 'My Events') {
-        $('calendar-name').value = importedName.slice(0, 60);
-        syncCalendarName();
-      }
-    }
-
-    var added = 0;
-    var hitCap = false;
-    /* Replace mode clears the list only once at least one imported event is
-     * about to land: a failed replace must leave the existing list intact, and
-     * the snapshot is the undo path back to both the list and the form. */
+    var applyImportedName = !!importedName && $('calendar-name').value.trim() === 'My Events';
     var replaceMode = $('import-mode-replace').checked;
     var previousEvents = replaceMode ? cal.events.slice() : null;
     var previousForm = replaceMode ? snapshotForm() : null;
-    if (replaceMode) {
-      /* Leave edit mode before the swap so a stale Update target cannot outlive
-       * the list it pointed at; the snapshot above already captured the edit
-       * context, so Undo (and the zero-added rollback) restores it. */
-      exitEditMode();
-      cal.clear();
-    }
+    var capacity = replaceMode ? MAX_EVENTS : Math.max(0, MAX_EVENTS - cal.events.length);
+    var candidates = [];
+    var hitCap = false;
     result.events.forEach(function (ev) {
-      if (cal.events.length >= MAX_EVENTS) { hitCap = true; return; }
-      /* Skip an event only if ics.js rejects it outright; the count below
-       * already tells the visitor when fewer events landed than were found. */
-      try {
-        cal.addEvent(importOptions(ev));
-        added++;
-      } catch (err) { /* ignore and continue */ }
+      if (candidates.length >= capacity) { hitCap = true; return; }
+      try { candidates.push(new IcsGenerator.VEvent(importOptions(ev))); }
+      catch (err) { /* preserve existing UX: report the imported/parsed count below */ }
     });
-
-    if (replaceMode && added === 0) {
-      /* A replace that imported nothing is a failure: put the previous list,
-       * form and calendar name back before the failure status below. */
-      cal.events = previousEvents;
-      restoreForm(previousForm);
-      restoreEditState(previousForm);
-      restoreCalendarName(previousCalendarName);
-      render();
+    var added = candidates.length;
+    if (added) {
+      if (replaceMode) exitEditMode();
+      try {
+        runCalendarMutation('human_import', function () {
+          if (replaceMode) cal.events = [];
+          candidates.forEach(function (candidate) { cal.events.push(candidate); });
+          if (applyImportedName) {
+            if (calendarNameTimer) { clearTimeout(calendarNameTimer); calendarNameTimer = null; }
+            $('calendar-name').value = importedName.slice(0, 60);
+            cal.options.name = $('calendar-name').value.trim();
+          }
+        });
+      } catch (err) {
+        if (replaceMode) {
+          restoreForm(previousForm);
+          restoreEditState(previousForm);
+        }
+        if (applyImportedName) restoreCalendarName(previousCalendarName);
+        setImportStatus('Import failed: ' + String(err.message || err), true);
+        return;
+      }
     }
 
     if (added) {
@@ -2629,9 +2675,9 @@
    * because localStorage throws on some schemes (file:// in some browsers,
    * private mode, disabled storage) and a failure must never break the page. */
   var STORAGE_KEY = 'ics-gen-v2';
-  /* 3 adds calendarName/fileName; 2 wraps records as { options, uid };
-   * 1 was the flat options array and is still accepted on restore. */
-  var STORAGE_VERSION = 3;
+  /* 4 adds opaque appId alongside each UID/options record; 3 adds calendarName/fileName,
+   * 2 wraps records as { options, uid }, and 1 was the flat options array. */
+  var STORAGE_VERSION = 4;
   var MAX_RESTORED_EVENTS = MAX_EVENTS;
   /* Set when a restore leaves the stored payload unreadable or only partly
    * restored. While locked, saveEvents() writes nothing, so a metadata edit
@@ -2668,13 +2714,17 @@
   function saveVtimezonePref() {
     try {
       localStorage.setItem(VTIMEZONE_KEY, cal.includeVtimezone ? '1' : '0');
-    } catch (e) { /* storage may be unavailable; the toggle still works this session */ }
+      return null;
+    } catch (e) { return 'The VTIMEZONE preference could not be saved in this browser.'; }
   }
 
   $('vtimezone-toggle').addEventListener('change', function () {
-    cal.includeVtimezone = $('vtimezone-toggle').checked;
-    saveVtimezonePref();
+    runCalendarMutation('human_vtimezone', function () {
+      cal.includeVtimezone = $('vtimezone-toggle').checked;
+    });
+    var warning = saveVtimezonePref();
     render();
+    if (warning) setStatus(warning, true);
   });
 
   function serializeDateValue(v) {
@@ -2707,25 +2757,52 @@
   }
 
   function saveEvents() {
-    if (storageLocked) return;
+    if (storageLocked) return null;
     try {
+      var appIds = actions.exportIdentities();
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         version: STORAGE_VERSION,
-        calendarName: $('calendar-name').value,
-        fileName: $('download-filename').value,
-        /* Each record carries its effective uid alongside the options so a
-         * reload reproduces the identical UID line instead of a new random one. */
-        events: cal.events.map(function (ev) {
+        calendarName: cal.options.name || '',
+        fileName: committedDownloadFilename,
+        /* appId and effective UID are independent: repeated ICS UIDs remain
+         * distinguishable and both identities survive reload. */
+        events: cal.events.map(function (ev, index) {
           var options = serializeOptions(ev.options);
           delete options.uid;
-          return { options: options, uid: ev.uid };
+          return { options: options, uid: ev.uid, appId: appIds[index] };
         })
       }));
       hideSaveWarning();
+      return null;
     } catch (e) {
       /* quota/security error — keep the warning visible until a save works */
       showSaveWarning();
+      return SAVE_BLOCKED_MSG;
     }
+  }
+
+  function handleActionCommit(change) {
+    var warnings = [];
+    var isEventMutation = change.kind === 'create_events' || change.kind === 'update_event' ||
+      change.kind === 'remove_events' || change.kind.indexOf('import_ics:') === 0;
+    if (isEventMutation) unlockStorage();
+    if (change.kind === 'set_calendar_options') {
+      if (calendarNameTimer) { clearTimeout(calendarNameTimer); calendarNameTimer = null; }
+      if (downloadFilenameTimer) { clearTimeout(downloadFilenameTimer); downloadFilenameTimer = null; }
+      $('calendar-name').value = change.settings.name;
+      $('download-filename').value = change.settings.filename;
+      committedDownloadFilename = change.settings.filename;
+      $('vtimezone-toggle').checked = change.settings.includeVtimezone;
+      var prefWarning = saveVtimezonePref();
+      if (prefWarning) warnings.push(prefWarning);
+    }
+    if (storageLocked) warnings.push('Saved data remains locked because the previous restore was incomplete; an explicit event-list change is required to resume saving.');
+    var saveWarning = render();
+    /* An older human Undo snapshot must never overwrite a newer tool commit. */
+    dismissUndoToast();
+    if (saveWarning) warnings.push(saveWarning);
+    setStatus(warnings.length ? warnings[0] : 'Calendar updated by connected tools.', warnings.length > 0);
+    return { warnings: warnings };
   }
 
   /* Returns { restored, saved, failed, unreadable }. `saved` is how many
@@ -2747,17 +2824,16 @@
     if (!data || typeof data !== 'object') {
       return { restored: 0, saved: 0, failed: true, unreadable: true };
     }
-    /* Accept v1's flat options and v2's wrapped records. Missing names leave
-     * the UI defaults intact, then save migrates whatever the controls hold.
-     * A newer/foreign version is left untouched in storage. */
+    /* Accept v1 flat records and v2/v3/v4 wrapped records. Missing names and
+     * IDs use defaults/generated values; unknown versions remain untouched. */
     var legacy = data.version === 1;
-    if (!legacy && data.version !== 2 && data.version !== STORAGE_VERSION) {
+    if (!legacy && data.version !== 2 && data.version !== 3 && data.version !== STORAGE_VERSION) {
       return { restored: 0, saved: 0, failed: true, unreadable: true };
     }
     if (!Array.isArray(data.events)) {
       return { restored: 0, saved: 0, failed: true, unreadable: true };
     }
-    if (data.version === STORAGE_VERSION) {
+    if (data.version >= 3) {
       if (typeof data.calendarName === 'string') $('calendar-name').value = data.calendarName.slice(0, 60);
       if (typeof data.fileName === 'string') $('download-filename').value = data.fileName.slice(0, 60);
     }
@@ -2765,11 +2841,19 @@
 
     var saved = data.events.length;
     var count = 0;
+    var restoredIdentities = [];
+    var seenIdentities = Object.create(null);
     var dropped = saved > MAX_RESTORED_EVENTS;
     data.events.slice(0, MAX_RESTORED_EVENTS).forEach(function (record) {
       if (!record || typeof record !== 'object') { dropped = true; return; }
       var options = legacy ? record : record.options;
       if (!options || typeof options !== 'object') { dropped = true; return; }
+      var appId = null;
+      if (data.version === STORAGE_VERSION) {
+        if (typeof record.appId === 'string' && /^evt_[A-Za-z0-9_-]{16,100}$/.test(record.appId) && !seenIdentities[record.appId]) {
+          appId = record.appId;
+        } else dropped = true; /* keep the event, regenerate its app ID, and preserve the restore lock */
+      }
       try {
         var ev = cal.addEvent(deserializeOptions(options));
         /* v1 records carry no uid, so the fresh one addEvent generated stands. */
@@ -2782,9 +2866,11 @@
           ev.uid = uid;
         }
         count++;
+        if (appId) seenIdentities[appId] = true;
+        restoredIdentities.push(appId);
       } catch (e) { dropped = true; /* an event that no longer validates is skipped */ }
     });
-    return { restored: count, saved: saved, failed: dropped, unreadable: false };
+    return { restored: count, saved: saved, failed: dropped, unreadable: false, identities: restoredIdentities };
   }
 
   /* ---------- init ---------- */
@@ -2802,8 +2888,9 @@
   var savedTotal = 0;
   var restoreFailed = false;
   var restoreUnreadable = false;
+  var restoreResult = { restored: 0, saved: 0, failed: false, unreadable: false, identities: [] };
   try {
-    var restoreResult = restoreEvents();
+    restoreResult = restoreEvents();
     restored = restoreResult.restored;
     savedTotal = restoreResult.saved;
     restoreFailed = restoreResult.failed;
@@ -2816,6 +2903,27 @@
     restoreUnreadable = true;
   }
   if (restoreFailed) storageLocked = true;
+  committedDownloadFilename = $('download-filename').value;
+  actions = IcsCalendarActions.create({
+    calendar: cal,
+    getSettings: getActionSettings,
+    onCommit: handleActionCommit,
+    authorizeDestructive: function (request) {
+      return destructiveApprovalHandler ? destructiveApprovalHandler(request) : false;
+    }
+  });
+  var generatedIds = actions.exportIdentities();
+  var restoredIds = restoreResult.identities || [];
+  var usedRestoredIds = Object.create(null);
+  var identityIds = generatedIds.map(function (generatedId, index) {
+    var candidate = restoredIds[index];
+    if (typeof candidate === 'string' && /^evt_[A-Za-z0-9_-]{16,100}$/.test(candidate) && !usedRestoredIds[candidate]) {
+      usedRestoredIds[candidate] = true;
+      return candidate;
+    }
+    return generatedId;
+  });
+  actions.importIdentities(identityIds);
   render();
   if (restoreUnreadable) {
     setStatus('Saved events could not be restored — they were left untouched in storage.', true);
@@ -2825,6 +2933,27 @@
     setStatus('Restored ' + restored + ' saved event(s).');
   } else if (savedTotal > 0) {
     setStatus('Saved events could not be restored — they were left untouched in storage.', true);
+  }
+  /* Optional milestone-3 adapter seam. The raw calendar is never exported on
+   * window; only the trusted adapter receives this closure-scoped action
+   * service and narrow host callbacks, after restore, identities, and render. */
+  flushMetadataTimers();
+  if (window.IcsWebMcp && typeof window.IcsWebMcp.connect === 'function') {
+    try {
+      window.IcsWebMcp.connect({
+        actions: actions,
+        host: {
+          getSettings: getActionSettings,
+          flushPendingMetadata: flushMetadataTimers,
+          setStatus: setStatus,
+          setDestructiveApprovalHandler: function (handler) {
+            destructiveApprovalHandler = typeof handler === 'function' ? handler : null;
+          }
+        }
+      });
+    } catch (e) {
+      setStatus('The connected calendar-tools adapter could not initialize.', true);
+    }
   }
   /* Start keyboard visitors in the first field (no scroll-jumping). */
   $('title').focus();

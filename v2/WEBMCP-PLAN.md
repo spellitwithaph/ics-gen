@@ -9,7 +9,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 ## Ordered milestones
 
 - [x] 1. Shared actions and tests: read calendar/list/get; atomic batch creation, patch update, removal, preview/append/replace ICS import, bounded/chunkable ICS export, calendar options; stable opaque event IDs separate from ICS UID; runtime validation; explicit dates/zones/DST; revision checks; idempotency; cancellation; import warnings and limits.
-- [ ] 2. Integrate UI with shared mutation/commit boundary, persistence, render/status/undo. Preserve human drafts, UID, complex recurrence/reminders, restored-data lock, and the 200-event cap. Reads never render/save. Persist opaque IDs if feasible without compromising backward-compatible restore. All mutation paths invalidate stale revisions/approvals.
+- [x] 2. Integrate UI with shared mutation/commit boundary, persistence, render/status/undo. Preserve human drafts, UID, complex recurrence/reminders, restored-data lock, and the 200-event cap. Reads never render/save. Persist opaque IDs with backward-compatible restore. All mutation paths invalidate stale revisions/approvals.
 - [ ] 3. Imperative WebMCP adapter and browser-visible status/privacy/confirmation: nine primary tools (`get_calendar`, `list_events`, `get_event`, `create_events`, `update_event`, `remove_events`, `import_ics`, `export_ics`, `set_calendar_options`), safe annotations, current `document.modelContext` API, initialize after restore, feature detection, safe registration cleanup/cancellation, no cross-origin exposure. Destructive approval must be a real user action tied to exact operation and revision; no agent-set confirmation boolean. No event text in tool descriptions. Download may remain a human output action; generated ICS must be available directly to agents.
 - [ ] 4. Regression and browser acceptance coverage: action/adapter contracts, UI parity, unsupported browser, discovery/actual API invocation where runtime permits, invalid inputs causing no partial mutation, duplicate UIDs/retries/stale state/DST/import limits/persistence failure/cancellation. Independently parse exported ICS. Include repeatable headed Chrome/DevTools MCP testing instructions and natural-language scenarios.
 - [ ] 5. Documentation, independent sequential review, fixes, final clean committed branch. Bump README `Last updated` UTC timestamp on every implementation/docs commit. Report real test results and explicitly distinguish mocked adapter tests from native WebMCP browser verification.
@@ -71,5 +71,44 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   atomicity, duplicate UIDs, identity hooks, stale revisions, retries, DST,
   strict dates, patch preservation, parser warnings/limits, export round-trip,
   cancellation, and host failures.
-- Native WebMCP was not tested; no adapter/UI exists yet. Milestones 2–5 remain
-  unchecked. The baseline above records the pre-change result.
+- Native WebMCP was not tested; the adapter was not part of milestone 1. The
+  baseline above records the pre-change result.
+
+### Milestone 2 — completed (2026-11-09)
+
+- Loaded `calendar-actions.js` before `app.js`; the app restores saved events and
+  opaque IDs, creates one closure-private service instance, and only then renders
+  and exposes the optional connection seam. The raw calendar is not exported.
+- Added trusted synchronous `actions.runHostMutation(kind, mutate, options)` for
+  UI-owned mutations. It validates the event cap, detects unsynchronized writes,
+  rolls back failures, preserves/assigns identities, and advances revision once
+  per effective mutation (with an explicit force option for empty clear and
+  filename metadata commits). The app routes human add/edit/duplicate/remove,
+  clear, samples, imports, Undo, calendar name/filename, and VTIMEZONE changes
+  through this boundary. Tool commits share render, storage, and status handling;
+  previous human Undo snapshots are dismissed so they cannot overwrite a newer
+  tool write. Reads remain side-effect-free.
+- Human event edits transfer the existing opaque ID to the replacement object
+  and retain the ICS UID. If a tool updates/removes an event while its form draft
+  is open, submitting the stale form is rejected without losing the draft or
+  silently converting it to an add. Form drafts are not part of render/save.
+- Bumped localStorage envelope to v4 to persist `appId` alongside `uid` and
+  options; v1–v3 payloads remain readable. Invalid/missing/duplicate v4 IDs are
+  regenerated without dropping valid events, and keep partial-restore storage
+  locked. IDs and saved UIDs survive reload and Undo.
+- Integration seam contract (adapter not implemented): after restore, identity
+  import, initial render/status, and pending metadata flush, the app optionally
+  calls `window.IcsWebMcp.connect({actions, host})`. `actions` is the shared
+  nine-operation service instance. `host` supplies `getSettings()`,
+  `flushPendingMetadata()`, `setStatus(message, isError)`, and
+  `setDestructiveApprovalHandler(fn)`. The later adapter must flush pending
+  metadata before invoking tools. Destructive approval remains fail-closed until
+  a trusted user-confirmation UI installs a real callback. No native
+  WebMCP claims are made.
+- Added a zero-dependency DOM/app harness that executes the real v2 HTML, scripts,
+  and app; integration tests cover shared UI/tool state, draft preservation,
+  identity across edit/Undo/reload and damaged restore, stale edits, metadata
+  flush, VTIMEZONE, replace-import Undo, stale Undo invalidation, and storage
+  failure/lock recovery. `node --check` passed for changed JavaScript and
+  `node v2/tests/run.js` reports **148 passed, 0 failed**.
+- Milestones 3–5 remain unchecked and unimplemented.

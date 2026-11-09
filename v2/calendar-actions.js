@@ -13,6 +13,7 @@
  * - Optional synchronous `onCommit({kind, revision, settings, eventIds})` lets
  *   the host update UI/persist/status in its existing commit path. It may return
  *   {warnings:[...]} for persistence warnings. It must not mutate the calendar.
+ *   `runHostMutation` is intentionally not one of the agent-facing operations.
  *   A throw rolls the core mutation back. Keep rendering/storage failures as
  *   warnings rather than throwing after partially persisting.
  * - `authorizeDestructive(request)` is a private host capability, never an
@@ -20,8 +21,10 @@
  *   and revision, and resolve to true only after approval. No agent-supplied
  *   `confirmed` boolean is accepted. The callback is required for removal and
  *   replace imports; without it those actions fail closed.
- * - For every non-service UI mutation call `notifyExternalMutation()` after
- *   commit. When replacing an event object during edit/undo, call
+ * - For synchronous trusted UI mutations, use `actions.runHostMutation(kind,
+ *   mutate[, {force:true}])`; it applies one revision/identity commit, checks the
+ *   cap, and rolls back on failure. For changes outside a callback call
+ *   `notifyExternalMutation()` after commit. When replacing an event object during edit/undo, call
  *   `transferIdentity(oldEvent, newEvent)` first. On restore, call
  *   `importIdentities(ids)` with `exportIdentities()`' prior array, aligned to
  *   restored calendar order, before exposing actions. These hooks keep opaque
@@ -140,8 +143,9 @@
     opts = opts || {};
     if (typeof value !== 'string') error('INVALID_INPUT', path + ' must be a string.');
     if (value.length > max) error('LIMIT_EXCEEDED', path + ' must be at most ' + max + ' characters.');
-    if (!opts.allowControls && /[\u0000-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' must not contain control characters.');
-    if (opts.allowTextControls && /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' contains unsupported control characters.');
+    if (opts.allowTextControls) {
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' contains unsupported control characters.');
+    } else if (!opts.allowControls && /[\u0000-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' must not contain control characters.');
     for (var i = 0; i < value.length; i++) {
       var code = value.charCodeAt(i);
       if (code >= 0xd800 && code <= 0xdbff) {
@@ -913,6 +917,53 @@
           seen[id] = true;
         });
         calendar.events.forEach(function (ev, i) { ids.set(ev, identityList[i]); });
+        /* Startup restoration imports the persisted sidecar before exposing
+         * actions; include those IDs in the initial external-mutation baseline. */
+        exportCache = null;
+        lastFingerprint = calendarFingerprint();
+      },
+      runHostMutation: function (kind, mutate, options) {
+        if (typeof mutate !== 'function') throw new TypeError('runHostMutation() requires a synchronous mutator.');
+        options = options || {};
+        if (!plainObject(options) || Object.keys(options).some(function (k) { return k !== 'force'; }) || (options.force !== undefined && typeof options.force !== 'boolean')) {
+          throw new TypeError('runHostMutation() options may only contain a boolean force flag.');
+        }
+        assertCalendarSynchronized();
+        var beforeEvents = calendar.events.slice();
+        var beforeOptions = calendar.options || {};
+        var beforeOptionRef = beforeOptions;
+        var beforeValues = {};
+        ['name', 'desc', 'includeVtimezone'].forEach(function (k) { beforeValues[k] = hasOwn(beforeOptions, k) ? { had: true, value: beforeOptions[k] } : { had: false }; });
+        var beforeInclude = calendar.includeVtimezone;
+        var beforeRevision = revision;
+        var beforeFingerprint = lastFingerprint;
+        var beforeExportCache = exportCache;
+        try {
+          var value = mutate();
+          if (value && typeof value.then === 'function') throw new TypeError('runHostMutation() mutators must be synchronous.');
+          checkCalendarSize();
+          ensureIds(calendar.events);
+          var fingerprint = calendarFingerprint();
+          var changed = fingerprint !== beforeFingerprint || options.force === true;
+          if (changed) {
+            revision++;
+            exportCache = null;
+            lastFingerprint = fingerprint;
+          }
+          return { value: value, revision: revision, changed: changed };
+        } catch (e) {
+          calendar.events = beforeEvents;
+          calendar.options = beforeOptionRef;
+          ['name', 'desc', 'includeVtimezone'].forEach(function (k) {
+            if (beforeValues[k].had) beforeOptionRef[k] = beforeValues[k].value;
+            else delete beforeOptionRef[k];
+          });
+          calendar.includeVtimezone = beforeInclude;
+          revision = beforeRevision;
+          lastFingerprint = beforeFingerprint;
+          exportCache = beforeExportCache;
+          throw e;
+        }
       },
       notifyExternalMutation: function () {
         checkCalendarSize();

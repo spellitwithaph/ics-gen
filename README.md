@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T18:24:35Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T19:04:57Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -21,8 +21,8 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 A v2 of the site is in development and served from `/v2/`, so the stable
 version can keep running untouched at the site root. `/` remains v1; `/v2/` is
 the preview where new work lands until it is promoted. What `/v2/` adds over
-v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
-`v2/ics-parse.js`):
+v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
+`v2/calendar-actions.js`):
 
 - **Event list** — edit events in place (the UID is kept stable across an
   edit), duplicate them with one click, and see them sorted by start date.
@@ -38,13 +38,21 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
   `IcsGenerator.Calendar`. It uses stable opaque app IDs separate from ICS UIDs,
   revision checks, explicit timezone/DST inputs, atomic writes, retry
   idempotency, bounded pagination/export chunks, and a fail-closed host approval
-  callback for removals/replacements. The UI adapter is a later milestone.
-- **Persistence** — events, the calendar name, the download filename, and the
-  VTIMEZONE preference are saved in the browser's localStorage, so events are
-  restored on reload. Saved data is treated as untrusted: a failed or
-  unreadable restore leaves the saved data untouched and pauses saving until
-  the visitor makes an explicit change to the event list (add, edit, remove,
-  clear, import, or samples — including clearing an empty list).
+  callback for removals/replacements. The agent adapter is not implemented yet.
+- **Shared UI/action lifecycle (milestone 2)** — `v2/app.js` creates the shared
+  service after restore; human add/edit/duplicate/remove/clear/sample/import/
+  undo and toolbar-setting changes use `actions.runHostMutation` to synchronize
+  revisions, rendering, status, and persistence. Edits transfer opaque IDs
+  without changing the ICS UID, stale edit drafts are retained, and newer tool
+  commits dismiss older Undo snapshots. An optional
+  `IcsWebMcp.connect({actions, host})` seam is invoked
+  after initialization when present; this is not the adapter or native WebMCP.
+- **Persistence** — events, opaque app IDs, calendar name, download filename,
+  and VTIMEZONE preference are saved in the browser's localStorage, so identity
+  and state survive reloads. Saved data is treated as untrusted: an unreadable
+  or partly invalid restore leaves it untouched and pauses saving until the
+  visitor explicitly changes the event list (add, edit, remove, clear, import,
+  or samples — including clearing an empty list).
 - **Form** — inline per-field validation with focus moved to the first invalid
   field; a weekly day-of-week picker plus occurrence-count and end-date
   recurrence ends; rules the form cannot represent exactly are preserved on

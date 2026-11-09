@@ -432,6 +432,18 @@ test('cancellation after a destructive approval still prevents commit', async fu
   assert.eq(h.calendar.events.length, 1);
 });
 
+test('multiline descriptions and organizer/attendee names are preserved safely', async function () {
+  var h = harness();
+  var result = await h.service.create_events(addArgs(0, [Object.assign(event('Text'), {
+    description: 'line one\nline two',
+    organizer: { email: 'host@example.com', name: 'Line Host' },
+    attendees: [{ email: 'guest@example.com', name: 'Guest One' }]
+  })], 'multiline-key-1'));
+  assert.eq(result.ok, true);
+  assert.eq(h.calendar.events[0].options.description, 'line one\nline two');
+  assert.includes(h.calendar.toString(), 'DESCRIPTION:line one\\nline two');
+});
+
 test('event option bounds and unpaired Unicode are rejected at runtime', async function () {
   var h = harness();
   errorCode(await h.service.create_events(addArgs(0, [Object.assign(event('surrogate'), { description: '\ud800' })], 'bound-key-0001')), 'INVALID_INPUT');

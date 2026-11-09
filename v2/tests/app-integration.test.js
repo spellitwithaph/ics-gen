@@ -1,0 +1,296 @@
+'use strict';
+
+var AppHarness = require('./app-harness');
+
+function boot(storage) {
+  var connection = null;
+  var app = AppHarness.createApp(storage, function (value) { connection = value; });
+  assert.ok(connection, 'the app should expose its optional adapter seam after initialization');
+  return { app: app, connection: connection };
+}
+function submitTitle(app, title) {
+  app.document.getElementById('title').value = title;
+  app.document.getElementById('event-form').dispatchEvent(new AppHarness.FakeEvent('submit', { cancelable: true }));
+}
+function tool(app, connection, operation, args) {
+  return connection.actions[operation](app.toVm(args || {}));
+}
+async function list(app, connection) {
+  return tool(app, connection, 'list_events', {}).then(function (result) { return result.events; });
+}
+function row(app, index) {
+  return app.document.getElementById('event-list').querySelector('li[data-index="' + index + '"]');
+}
+function findButton(element, text) {
+  return element.querySelectorAll('button').filter(function (button) { return button.textContent === text; })[0];
+}
+function serviceEvent(title, start) {
+  return { title: title, allDay: false, start: start || '2027-04-12T10:00:00Z', durationMinutes: 60 };
+}
+
+test('the UI and shared service commit the same calendar, preserve drafts, and persist opaque IDs across reload', async function () {
+  var storage = AppHarness.makeStorage();
+  var first = boot(storage);
+  assert.eq(first.app.window.calendar, undefined);
+  assert.eq(first.app.window.actions, undefined);
+  submitTitle(first.app, 'Human event');
+  assert.eq(first.connection.actions.getRevision(), 1);
+  var human = (await list(first.app, first.connection))[0];
+  var unapproved = await tool(first.app, first.connection, 'remove_events', {
+    revision: 1, appIds: [human.appId]
+  });
+  assert.eq(unapproved.ok, false);
+  assert.eq(unapproved.error.code, 'APPROVAL_REQUIRED');
+  assert.eq((await list(first.app, first.connection)).length, 1);
+  first.app.document.getElementById('title').value = 'Unsubmitted form draft';
+
+  var created = await tool(first.app, first.connection, 'create_events', {
+    revision: 1,
+    idempotencyKey: 'integration-create-01',
+    events: [serviceEvent('Tool event')]
+  });
+  assert.eq(created.ok, true);
+  assert.eq(created.revision, 2);
+  assert.eq(first.app.document.getElementById('event-count').textContent, '2 events');
+  assert.eq(first.app.document.getElementById('title').value, 'Unsubmitted form draft');
+  var beforeReload = await list(first.app, first.connection);
+  var saved = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.eq(saved.version, 4);
+  assert.eq(saved.events.length, 2);
+  assert.eq(saved.events[0].appId, beforeReload[0].appId);
+  assert.eq(saved.events[1].appId, beforeReload[1].appId);
+
+  var second = boot(storage);
+  var afterReload = await list(second.app, second.connection);
+  assert.eq(afterReload.length, 2);
+  assert.eq(afterReload[0].appId, beforeReload[0].appId);
+  assert.eq(afterReload[1].appId, beforeReload[1].appId);
+  assert.eq(second.app.document.getElementById('event-count').textContent, '2 events');
+});
+
+test('human edits preserve app IDs, stale tool edits retain the draft, and Undo restores identities', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  submitTitle(host.app, 'Original');
+  var initial = (await list(host.app, host.connection))[0];
+  var edit = findButton(row(host.app, 0), 'Edit');
+  edit.click();
+  host.app.document.getElementById('title').value = 'My unsaved draft';
+
+  var agentUpdate = await tool(host.app, host.connection, 'update_event', {
+    revision: 1,
+    appId: initial.appId,
+    patch: { title: 'Tool updated title' }
+  });
+  assert.eq(agentUpdate.ok, true);
+  assert.eq(host.app.document.getElementById('title').value, 'My unsaved draft');
+  host.app.document.getElementById('event-form').dispatchEvent(new AppHarness.FakeEvent('submit', { cancelable: true }));
+  assert.eq(host.app.document.getElementById('title').value, 'My unsaved draft');
+  assert.includes(host.app.document.getElementById('status-msg').textContent, 'changed while you were editing');
+  var afterStaleSubmit = (await list(host.app, host.connection))[0];
+  assert.eq(afterStaleSubmit.title, 'Tool updated title');
+  assert.eq(afterStaleSubmit.appId, initial.appId);
+  assert.eq(host.connection.actions.getRevision(), 2);
+
+  host.app.document.getElementById('cancel-edit-btn').click();
+  findButton(row(host.app, 0), 'Edit').click();
+  host.app.document.getElementById('title').value = 'Human corrected title';
+  host.app.document.getElementById('event-form').dispatchEvent(new AppHarness.FakeEvent('submit', { cancelable: true }));
+  var humanEdit = (await list(host.app, host.connection))[0];
+  assert.eq(humanEdit.title, 'Human corrected title');
+  assert.eq(humanEdit.appId, initial.appId);
+
+  findButton(row(host.app, 0), 'Remove').click();
+  assert.eq((await list(host.app, host.connection)).length, 0);
+  host.app.document.getElementById('undo-btn').click();
+  var undone = (await list(host.app, host.connection))[0];
+  assert.eq(undone.appId, initial.appId);
+  assert.eq(undone.title, 'Human corrected title');
+  assert.eq(host.connection.actions.getRevision(), 5);
+});
+
+test('duplicate, sample replacement, clear, and their Undo actions synchronize one revision each', async function () {
+  var host = boot(AppHarness.makeStorage());
+  submitTitle(host.app, 'Original');
+  var original = (await list(host.app, host.connection))[0];
+  findButton(row(host.app, 0), 'Duplicate').click();
+  var duplicated = await list(host.app, host.connection);
+  assert.eq(duplicated.length, 2);
+  assert.ok(duplicated[0].appId !== duplicated[1].appId);
+  assert.eq(host.connection.actions.getRevision(), 2);
+
+  host.app.document.getElementById('sample-btn').click();
+  assert.eq((await list(host.app, host.connection)).length, 3);
+  assert.eq(host.connection.actions.getRevision(), 3);
+  host.app.document.getElementById('undo-btn').click();
+  var afterSampleUndo = await list(host.app, host.connection);
+  assert.eq(afterSampleUndo.length, 2);
+  assert.eq(afterSampleUndo[0].appId, duplicated[0].appId);
+  assert.eq(afterSampleUndo[1].appId, duplicated[1].appId);
+  assert.eq(host.connection.actions.getRevision(), 4);
+
+  host.app.document.getElementById('clear-btn').click();
+  assert.eq((await list(host.app, host.connection)).length, 0);
+  assert.eq(host.connection.actions.getRevision(), 5);
+  host.app.document.getElementById('undo-btn').click();
+  var afterClearUndo = await list(host.app, host.connection);
+  assert.eq(afterClearUndo[0].appId, original.appId);
+  assert.eq(afterClearUndo[1].appId, duplicated[1].appId);
+  assert.eq(host.connection.actions.getRevision(), 6);
+});
+
+test('a newer tool commit dismisses stale human Undo snapshots', async function () {
+  var host = boot(AppHarness.makeStorage());
+  submitTitle(host.app, 'Human event');
+  findButton(row(host.app, 0), 'Remove').click();
+  assert.eq(host.app.document.getElementById('undo-toast').hidden, false);
+  var result = await tool(host.app, host.connection, 'create_events', {
+    revision: 2,
+    idempotencyKey: 'integration-after-undo-01',
+    events: [serviceEvent('Tool event')]
+  });
+  assert.eq(result.ok, true);
+  assert.eq(host.app.document.getElementById('undo-toast').hidden, true);
+  host.app.document.getElementById('undo-btn').click();
+  var events = await list(host.app, host.connection);
+  assert.eq(events.length, 1);
+  assert.eq(events[0].title, 'Tool event');
+});
+
+test('metadata timer flush synchronizes service settings and tool commits update controls without disturbing drafts', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  host.app.document.getElementById('title').value = 'Draft stays here';
+  var name = host.app.document.getElementById('calendar-name');
+  name.value = 'Human calendar';
+  name.dispatchEvent(new AppHarness.FakeEvent('input'));
+  var filename = host.app.document.getElementById('download-filename');
+  filename.value = 'human-export';
+  filename.dispatchEvent(new AppHarness.FakeEvent('input'));
+  host.connection.host.flushPendingMetadata();
+  assert.eq(host.connection.actions.getRevision(), 2);
+  var settings = await tool(host.app, host.connection, 'get_calendar', {});
+  assert.eq(settings.settings.name, 'Human calendar');
+  assert.eq(settings.settings.filename, 'human-export');
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).calendarName, 'Human calendar');
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).fileName, 'human-export');
+
+  var updated = await tool(host.app, host.connection, 'set_calendar_options', {
+    revision: 2,
+    patch: { name: 'Tool calendar', filename: 'tool-export', includeVtimezone: true }
+  });
+  assert.eq(updated.ok, true);
+  assert.eq(updated.revision, 3);
+  assert.eq(name.value, 'Tool calendar');
+  assert.eq(filename.value, 'tool-export');
+  assert.eq(host.app.document.getElementById('vtimezone-toggle').checked, true);
+  assert.eq(host.app.document.getElementById('title').value, 'Draft stays here');
+  var persisted = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.eq(persisted.calendarName, 'Tool calendar');
+  assert.eq(persisted.fileName, 'tool-export');
+  assert.eq(storage.getItem('ics-gen-v2-vtimezone'), '1');
+
+  host.app.document.getElementById('vtimezone-toggle').checked = false;
+  host.app.document.getElementById('vtimezone-toggle').dispatchEvent(new AppHarness.FakeEvent('change'));
+  assert.eq(host.connection.actions.getRevision(), 4);
+  assert.eq(storage.getItem('ics-gen-v2-vtimezone'), '0');
+  var afterToggle = await tool(host.app, host.connection, 'get_calendar', {});
+  assert.eq(afterToggle.settings.includeVtimezone, false);
+});
+
+test('human replace imports use one shared commit and Undo restores prior opaque IDs', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  submitTitle(host.app, 'Before import');
+  var oldEvent = (await list(host.app, host.connection))[0];
+  var ics = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0',
+    'BEGIN:VEVENT', 'UID:imported-event', 'DTSTART:20270412T100000Z',
+    'DTEND:20270412T110000Z', 'SUMMARY:Imported event', 'END:VEVENT',
+    'END:VCALENDAR', ''
+  ].join('\r\n');
+  host.app.document.getElementById('import-mode-replace').checked = true;
+  host.app.document.getElementById('import-text').value = ics;
+  host.app.document.getElementById('import-text-btn').click();
+  var imported = await list(host.app, host.connection);
+  assert.eq(imported.length, 1);
+  assert.eq(imported[0].title, 'Imported event');
+  assert.ok(imported[0].appId !== oldEvent.appId);
+  assert.eq(host.connection.actions.getRevision(), 2);
+
+  host.app.document.getElementById('undo-btn').click();
+  var restored = await list(host.app, host.connection);
+  assert.eq(restored.length, 1);
+  assert.eq(restored[0].title, 'Before import');
+  assert.eq(restored[0].appId, oldEvent.appId);
+  assert.eq(host.connection.actions.getRevision(), 3);
+});
+
+test('storage failures are surfaced as action warnings and later commits recover', async function () {
+  var storage = AppHarness.makeStorage();
+  storage.failWrites = true;
+  var host = boot(storage);
+  var created = await tool(host.app, host.connection, 'create_events', {
+    revision: 0,
+    idempotencyKey: 'integration-storage-1',
+    events: [serviceEvent('Stored later')]
+  });
+  assert.eq(created.ok, true);
+  assert.ok(created.warnings.some(function (warning) { return warning.indexOf('blocks saving') !== -1; }));
+  assert.eq(host.app.document.getElementById('save-warning').hidden, false);
+
+  storage.failWrites = false;
+  var recovered = await tool(host.app, host.connection, 'update_event', {
+    revision: 1,
+    appId: created.created[0].appId,
+    patch: { title: 'Saved again' }
+  });
+  assert.eq(recovered.ok, true);
+  assert.eq(recovered.warnings.length, 0);
+  assert.eq(host.app.document.getElementById('save-warning').hidden, true);
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).events[0].options.title, 'Saved again');
+});
+
+test('incomplete restores remain locked until an explicit UI list mutation, and duplicate IDs regenerate safely', async function () {
+  var raw = JSON.stringify({ version: 999, events: [] });
+  var storage = AppHarness.makeStorage({ 'ics-gen-v2': raw });
+  var locked = boot(storage);
+  var settings = await tool(locked.app, locked.connection, 'set_calendar_options', {
+    revision: 0, patch: { name: 'Not persisted over unknown data' }
+  });
+  assert.eq(settings.ok, true);
+  assert.ok(settings.warnings.some(function (warning) { return warning.indexOf('remains locked') !== -1; }));
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+  locked.app.document.getElementById('clear-btn').click();
+  assert.eq(JSON.parse(storage.getItem('ics-gen-v2')).version, 4);
+  assert.eq(locked.connection.actions.getRevision(), 2);
+
+  var validStorage = AppHarness.makeStorage();
+  var writer = boot(validStorage);
+  submitTitle(writer.app, 'One');
+  submitTitle(writer.app, 'Two');
+  var damaged = JSON.parse(validStorage.getItem('ics-gen-v2'));
+  damaged.events[1].appId = damaged.events[0].appId;
+  var damagedRaw = JSON.stringify(damaged);
+  validStorage.setItem('ics-gen-v2', damagedRaw);
+  var restored = boot(validStorage);
+  var events = await list(restored.app, restored.connection);
+  assert.eq(events.length, 2);
+  assert.ok(events[0].appId !== events[1].appId);
+  assert.eq(validStorage.getItem('ics-gen-v2'), damagedRaw);
+
+  var legacyStorage = AppHarness.makeStorage();
+  var legacyWriter = boot(legacyStorage);
+  submitTitle(legacyWriter.app, 'Legacy event');
+  var legacyPayload = JSON.parse(legacyStorage.getItem('ics-gen-v2'));
+  var legacyUid = legacyPayload.events[0].uid;
+  legacyPayload.version = 3;
+  delete legacyPayload.events[0].appId;
+  legacyStorage.setItem('ics-gen-v2', JSON.stringify(legacyPayload));
+  var migrated = boot(legacyStorage);
+  var migratedEvents = await list(migrated.app, migrated.connection);
+  assert.eq(migratedEvents.length, 1);
+  assert.eq(migratedEvents[0].uid, legacyUid);
+  assert.match(migratedEvents[0].appId, /^evt_[A-Za-z0-9_-]+$/);
+  assert.eq(JSON.parse(legacyStorage.getItem('ics-gen-v2')).version, 4);
+});
