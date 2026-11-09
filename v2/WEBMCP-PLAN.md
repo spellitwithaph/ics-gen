@@ -129,3 +129,16 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   `node v2/tests/run.js`: **157 passed, 0 failed**. Adapter tests use a mock
   `document.modelContext`; native browser verification is milestone 4.
 - Milestones 4–5 remain pending.
+
+### Milestone 4 — validation in progress
+
+- Native discovery/invocation works in local **Chrome for Testing 153.0.8010.12**
+  through agent-browser's WebMCP commands (no injected modelContext mock).
+  Confirmed zero tools before opt-in and all nine after opt-in; `get_calendar`
+  and four zoned event creations completed through native WebMCP.
+- The first native wall-time edit exposed inherited `timezone` conflicting with
+  a replacement wall-time object's zone. Fixed patch normalization to replace
+  the inherited zone while still rejecting an explicitly conflicting patch;
+  added regression coverage. **158 passed, 0 failed** after this fix.
+- The installed regular Chrome 138 does not expose WebMCP: unsupported status
+  is shown and the normal UI remains available.

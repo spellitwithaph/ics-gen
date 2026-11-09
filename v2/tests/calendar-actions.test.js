@@ -133,6 +133,34 @@ test('update patch preserves UID and complete imported recurrence, reminders, an
   assert.eq(update.event.appId, id);
 });
 
+test('wall-time patches replace an inherited zone without requiring a redundant clear', async function () {
+  var h = harness();
+  var made = await h.service.create_events(addArgs(0, [{
+    title: 'Zoned', allDay: false,
+    start: { date: '2027-03-09', time: '09:00', timeZone: 'America/New_York' },
+    durationMinutes: 60, alarms: [{ trigger: -15 }]
+  }]));
+  var id = made.created[0].appId;
+  var moved = await h.service.update_event({ revision: 1, appId: id, patch: {
+    start: { date: '2027-03-09', time: '10:00', timeZone: 'America/New_York' }
+  } });
+  assert.eq(moved.ok, true);
+  assert.eq(moved.event.start, '2027-03-09T15:00:00.000Z');
+  assert.eq(moved.event.timezone, 'America/New_York');
+  assert.eq(moved.event.uid, made.created[0].uid);
+  var details = await h.service.get_event({ appId: id });
+  assert.deep(details.event.alarms, [{ trigger: -15 }]);
+  var changedZone = await h.service.update_event({ revision: 2, appId: id, patch: {
+    start: { date: '2027-03-09', time: '10:00', timeZone: 'Europe/London' }
+  } });
+  assert.eq(changedZone.ok, true);
+  assert.eq(changedZone.event.timezone, 'Europe/London');
+  errorCode(await h.service.update_event({ revision: 3, appId: id, patch: {
+    start: { date: '2027-03-09', time: '10:00', timeZone: 'Europe/London' }, timezone: 'America/New_York'
+  } }), 'INVALID_INPUT');
+  assert.eq(h.service.getRevision(), 3);
+});
+
 test('patch null clears optional fields but cannot clear required event fields', async function () {
   var h = harness();
   var created = await h.service.create_events(addArgs(0, [Object.assign(event('Clear'), { description: 'x', location: 'y' })]));

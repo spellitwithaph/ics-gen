@@ -802,6 +802,11 @@
           delete merged[k];
         } else merged[k] = v;
       });
+      /* A wall-time replacement supplies its own zone. Do not mistake the
+       * previous event's retained zone for an explicitly conflicting input. */
+      if (hasOwn(args.patch, 'start') && plainObject(args.patch.start) && !hasOwn(args.patch, 'timezone')) {
+        delete merged.timezone;
+      }
       if (hasOwn(args.patch, 'allDay') && args.patch.allDay !== found.event.allDay && !hasOwn(args.patch, 'start')) {
         error('INVALID_INPUT', 'Changing allDay requires a matching new start value.');
       }
