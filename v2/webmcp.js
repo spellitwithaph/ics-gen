@@ -113,28 +113,28 @@
     var patchSchema = object(patchProperties);
     patchSchema.minProperties = 1;
     var idempotencyKey = string(128, { minLength: 8, pattern: '^[A-Za-z0-9._:-]{8,128}$' });
-    var sessionId = string(36, { minLength: 36, pattern: '^doc_[0-9a-f]{32}$', description: 'Page-session namespace returned by get_calendar; re-read get_calendar after reload or reconnect.' });
+    var pageContext = string(36, { minLength: 36, pattern: '^doc_[0-9a-f]{32}$', description: 'Page-session namespace returned by get_calendar; re-read get_calendar after reload or reconnect.' });
     var revision = { type: 'integer', minimum: 0 };
     var schemas = {
-      get_calendar: object({ revision: revision, sessionId: sessionId }),
-      list_events: object({ revision: revision, sessionId: sessionId, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } }),
-      get_event: object({ revision: revision, sessionId: sessionId, appId: id }, ['appId']),
+      get_calendar: object({ revision: revision, pageContext: pageContext }),
+      list_events: object({ revision: revision, pageContext: pageContext, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } }),
+      get_event: object({ revision: revision, pageContext: pageContext, appId: id }, ['appId']),
       create_events: object({
-        revision: revision, sessionId: sessionId,
+        revision: revision, pageContext: pageContext,
         idempotencyKey: idempotencyKey,
         events: { type: 'array', minItems: 1, maxItems: 200, items: eventSchema }
-      }, ['revision', 'sessionId', 'idempotencyKey', 'events']),
-      update_event: object({ revision: revision, sessionId: sessionId, appId: id, patch: patchSchema }, ['revision', 'sessionId', 'appId', 'patch']),
-      remove_events: object({ revision: revision, sessionId: sessionId, appIds: { type: 'array', minItems: 1, maxItems: 200, items: id } }, ['revision', 'sessionId', 'appIds']),
+      }, ['revision', 'pageContext', 'idempotencyKey', 'events']),
+      update_event: object({ revision: revision, pageContext: pageContext, appId: id, patch: patchSchema }, ['revision', 'pageContext', 'appId', 'patch']),
+      remove_events: object({ revision: revision, pageContext: pageContext, appIds: { type: 'array', minItems: 1, maxItems: 200, items: id } }, ['revision', 'pageContext', 'appIds']),
       import_ics: object({
-        revision: revision, sessionId: sessionId,
+        revision: revision, pageContext: pageContext,
         mode: { type: 'string', enum: ['preview', 'append', 'replace'] },
         /* JSON Schema maxLength counts Unicode code points; runtime enforces the shared 2 MiB UTF-8 byte limit. */
         text: string(2097152, { description: 'Runtime limit: 2 MiB of UTF-8 bytes; schema maxLength is Unicode code points.' }), idempotencyKey: idempotencyKey
       }, ['mode', 'text']),
-      export_ics: object({ revision: revision, sessionId: sessionId, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 65536 } }, ['revision', 'sessionId']),
+      export_ics: object({ revision: revision, pageContext: pageContext, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 65536 } }, ['revision', 'pageContext']),
       set_calendar_options: object({
-        revision: revision, sessionId: sessionId,
+        revision: revision, pageContext: pageContext,
         patch: (function () {
           var patch = object({
             name: nullable(string(200)), desc: nullable(string(1000)),
@@ -143,11 +143,11 @@
           patch.minProperties = 1;
           return patch;
         })()
-      }, ['revision', 'sessionId', 'patch'])
+      }, ['revision', 'pageContext', 'patch'])
     };
     schemas.import_ics.allOf = [{
       if: { properties: { mode: { enum: ['append', 'replace'] } }, required: ['mode'] },
-      then: { required: ['revision', 'sessionId', 'idempotencyKey'] }
+      then: { required: ['revision', 'pageContext', 'idempotencyKey'] }
     }];
     return names.map(function (name) {
       return {
@@ -240,25 +240,25 @@
     return name === 'create_events' || (name === 'import_ics' && args && (args.mode === 'append' || args.mode === 'replace'));
   }
   function stripSessionId(args) {
-    if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.prototype.hasOwnProperty.call(args, 'sessionId')) return args;
+    if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.prototype.hasOwnProperty.call(args, 'pageContext')) return args;
     var out = Object.create(null);
-    Object.keys(args).forEach(function (key) { if (key !== 'sessionId') out[key] = args[key]; });
+    Object.keys(args).forEach(function (key) { if (key !== 'pageContext') out[key] = args[key]; });
     return out;
   }
   function validateSession(state, name, args) {
     var isObject = !!args && typeof args === 'object' && !Array.isArray(args);
-    var provided = isObject && Object.prototype.hasOwnProperty.call(args, 'sessionId');
-    var value = provided ? args.sessionId : undefined;
+    var provided = isObject && Object.prototype.hasOwnProperty.call(args, 'pageContext');
+    var value = provided ? args.pageContext : undefined;
     var required = requiresSession(name, args);
-    if (provided && (typeof value !== 'string' || !SESSION_ID_PATTERN.test(value))) return { error: failure('INVALID_SESSION_ID', 'sessionId must be the namespace returned by get_calendar.') };
-    if (!state.sessionId) {
+    if (provided && (typeof value !== 'string' || !SESSION_ID_PATTERN.test(value))) return { error: failure('INVALID_SESSION_ID', 'pageContext must be the namespace returned by get_calendar.') };
+    if (!state.pageContext) {
       if (required || provided) return { error: failure('SESSION_ID_UNAVAILABLE', 'Secure page-session IDs are unavailable; native writes are disabled. The calendar UI remains available.') };
       return { args: args, replayOnly: false };
     }
-    if (required && !provided) return { error: failure('SESSION_ID_REQUIRED', 'Include sessionId from get_calendar; after reload or reconnect, read get_calendar again.') };
-    var stale = provided && value !== state.sessionId;
+    if (required && !provided) return { error: failure('SESSION_ID_REQUIRED', 'Include pageContext from get_calendar; after reload or reconnect, read get_calendar again.') };
+    var stale = provided && value !== state.pageContext;
     if (stale && !staleReplayOperation(name, args)) return { error: {
-      ok: false, error: { code: 'STALE_SESSION', message: 'This request belongs to another page session. Read get_calendar for the current sessionId and revision; only a retained create/import retry may replay.' }
+      ok: false, error: { code: 'STALE_SESSION', message: 'This request belongs to another page session. Read get_calendar for the current pageContext and revision; only a retained create/import retry may replay.' }
     } };
     return { args: stripSessionId(args), replayOnly: !!stale };
   }
@@ -289,7 +289,7 @@
       if (session.replayOnly) actionContext.replayOnly = true;
       var result = await state.actions[name](session.args, actionContext);
       var serializable = cloneJson(result);
-      if (name === 'get_calendar' && serializable && serializable.ok === true) serializable.sessionId = state.sessionId;
+      if (name === 'get_calendar' && serializable && serializable.ok === true) serializable.pageContext = state.pageContext;
       invocationStatus(name, serializable);
       return serializable;
     } catch (error) {
@@ -350,9 +350,9 @@
         state.registered = true;
         state.registrationController = controller;
         element('agent-tools-retry').hidden = true;
-        status(state.sessionId
+        status(state.pageContext
           ? 'Agent tools are enabled and registered (9 tools).'
-          : 'Agent tools are registered, but secure session IDs are unavailable; native writes are disabled. The calendar UI remains available.', !state.sessionId);
+          : 'Agent tools are registered, but secure session IDs are unavailable; native writes are disabled. The calendar UI remains available.', !state.pageContext);
         return true;
       } catch (error) {
         controller.abort();
@@ -427,7 +427,7 @@
       registerPromise: null,
       registerPromiseActivation: null,
       activeExecutions: new Set(),
-      sessionId: createSessionId(),
+      pageContext: createSessionId(),
       toggleListener: null,
       retryListener: null,
       pagehideListener: null,

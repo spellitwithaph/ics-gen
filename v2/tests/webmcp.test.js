@@ -15,7 +15,7 @@ async function enable(host) {
   if (enabled && host.modelContext) {
     var info = await host.modelContext.executeTool(toolDefinition(host.modelContext, 'get_calendar'), toolArgs(host.app, {}));
     assert.eq(info.ok, true);
-    host.sessionId = info.sessionId;
+    host.pageContext = info.pageContext;
   }
   return enabled;
 }
@@ -26,7 +26,7 @@ function submitTitle(app, title) {
 function toolArgs(app, value) { return app.toVm(value); }
 function agentArgs(host, value) {
   var tagged = Object.assign({}, value || {});
-  if (host.sessionId) tagged.sessionId = host.sessionId;
+  if (host.pageContext) tagged.pageContext = host.pageContext;
   return toolArgs(host.app, tagged);
 }
 async function list(host) {
@@ -58,20 +58,20 @@ test('imperative adapter registers exactly nine strict tools with conservative a
     assert.eq(tool.annotations.untrustedContentHint, true);
   });
   assert.eq(toolDefinition(context, 'get_calendar').annotations.readOnlyHint, true);
-  assert.match(host.sessionId, /^doc_[0-9a-f]{32}$/);
+  assert.match(host.pageContext, /^doc_[0-9a-f]{32}$/);
   assert.eq(toolDefinition(context, 'list_events').annotations.readOnlyHint, true);
   assert.eq(toolDefinition(context, 'export_ics').annotations.readOnlyHint, true);
   assert.eq(toolDefinition(context, 'remove_events').annotations.consequentialHint, true);
   assert.eq(toolDefinition(context, 'import_ics').annotations.consequentialHint, true);
-  assert.eq(toolDefinition(context, 'create_events').inputSchema.required.join(','), 'revision,sessionId,idempotencyKey,events');
-  assert.eq(toolDefinition(context, 'create_events').inputSchema.properties.sessionId.pattern, '^doc_[0-9a-f]{32}$');
-  assert.eq(toolDefinition(context, 'update_event').inputSchema.required.join(','), 'revision,sessionId,appId,patch');
-  assert.eq(toolDefinition(context, 'remove_events').inputSchema.required.join(','), 'revision,sessionId,appIds');
-  assert.eq(toolDefinition(context, 'set_calendar_options').inputSchema.required.join(','), 'revision,sessionId,patch');
-  assert.eq(toolDefinition(context, 'export_ics').inputSchema.required.join(','), 'revision,sessionId');
+  assert.eq(toolDefinition(context, 'create_events').inputSchema.required.join(','), 'revision,pageContext,idempotencyKey,events');
+  assert.eq(toolDefinition(context, 'create_events').inputSchema.properties.pageContext.pattern, '^doc_[0-9a-f]{32}$');
+  assert.eq(toolDefinition(context, 'update_event').inputSchema.required.join(','), 'revision,pageContext,appId,patch');
+  assert.eq(toolDefinition(context, 'remove_events').inputSchema.required.join(','), 'revision,pageContext,appIds');
+  assert.eq(toolDefinition(context, 'set_calendar_options').inputSchema.required.join(','), 'revision,pageContext,patch');
+  assert.eq(toolDefinition(context, 'export_ics').inputSchema.required.join(','), 'revision,pageContext');
   var importSchema = toolDefinition(context, 'import_ics').inputSchema;
   assert.eq(importSchema.required.join(','), 'mode,text');
-  assert.eq(importSchema.allOf[0].then.required.join(','), 'revision,sessionId,idempotencyKey');
+  assert.eq(importSchema.allOf[0].then.required.join(','), 'revision,pageContext,idempotencyKey');
   assert.eq(toolDefinition(context, 'get_calendar').inputSchema.required, undefined);
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.appIds.maxItems, 200);
   assert.eq(toolDefinition(context, 'remove_events').inputSchema.properties.appIds.items.pattern, '^evt_[A-Za-z0-9_-]{16,100}$');
@@ -120,15 +120,15 @@ test('page-session IDs are per connection, never stored, and old committed creat
   var context1 = AppHarness.createModelContext();
   var first = boot(context1, storage);
   await enable(first);
-  var oldSession = first.sessionId;
+  var oldSession = first.pageContext;
   assert.match(oldSession, /^doc_[0-9a-f]{32}$/);
   var createPayload = { revision: 0, idempotencyKey: 'session-create-once', events: [{ title: 'Committed create', allDay: false, start: '2027-04-12T10:00:00Z' }] };
-  var createArgs = Object.assign({}, createPayload, { sessionId: oldSession });
+  var createArgs = Object.assign({}, createPayload, { pageContext: oldSession });
   var created = await context1.executeTool(toolDefinition(context1, 'create_events'), toolArgs(first.app, createArgs));
   assert.eq(created.ok, true);
   var text = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:session-import\r\nDTSTART:20270413T100000Z\r\nDTEND:20270413T110000Z\r\nSUMMARY:Committed import\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
   var importPayload = { revision: created.revision, mode: 'append', idempotencyKey: 'session-import-once', text: text };
-  var importArgs = Object.assign({}, importPayload, { sessionId: oldSession });
+  var importArgs = Object.assign({}, importPayload, { pageContext: oldSession });
   var imported = await context1.executeTool(toolDefinition(context1, 'import_ics'), toolArgs(first.app, importArgs));
   assert.eq(imported.ok, true);
   assert.eq((await list(first)).events.length, 2);
@@ -137,7 +137,7 @@ test('page-session IDs are per connection, never stored, and old committed creat
   var context2 = AppHarness.createModelContext();
   var second = boot(context2, storage);
   await enable(second);
-  assert.ok(second.sessionId !== oldSession, 'reload must establish a new namespace');
+  assert.ok(second.pageContext !== oldSession, 'reload must establish a new namespace');
   var createReplay = await context2.executeTool(toolDefinition(context2, 'create_events'), toolArgs(second.app, createArgs));
   var importReplay = await context2.executeTool(toolDefinition(context2, 'import_ics'), toolArgs(second.app, importArgs));
   assert.eq(createReplay.ok, true);
@@ -152,7 +152,7 @@ test('stale native sessions fail closed even when numeric revisions match, excep
   var context1 = AppHarness.createModelContext();
   var first = boot(context1, storage);
   await enable(first);
-  var oldSession = first.sessionId;
+  var oldSession = first.pageContext;
   var created = await context1.executeTool(toolDefinition(context1, 'create_events'), agentArgs(first, {
     revision: 0, idempotencyKey: 'session-stale-seed', events: [{ title: 'Keep me', allDay: false, start: '2027-04-12T10:00:00Z' }]
   }));
@@ -166,11 +166,11 @@ test('stale native sessions fail closed even when numeric revisions match, excep
   var nameInput = second.app.document.getElementById('calendar-name');
   nameInput.value = 'Pending human draft';
   async function stale(name, args, code) {
-    var result = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { sessionId: oldSession })));
+    var result = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { pageContext: oldSession })));
     assert.eq(result.ok, false, name + ' accepted an old page session');
     assert.eq(result.error.code, code, name + ' returned the wrong session error');
     if (name === 'create_events' || name === 'import_ics') {
-      var repeated = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { sessionId: oldSession })));
+      var repeated = await context2.executeTool(toolDefinition(context2, name), toolArgs(second.app, Object.assign({}, args, { pageContext: oldSession })));
       assert.eq(repeated.ok, false);
       assert.eq(repeated.error.code, code, 'an unrecorded old-session key must remain replay-only');
     }
@@ -182,7 +182,7 @@ test('stale native sessions fail closed even when numeric revisions match, excep
   }));
   assert.eq(missing.error.code, 'SESSION_ID_REQUIRED');
   var malformed = await context2.executeTool(toolDefinition(context2, 'create_events'), toolArgs(second.app, {
-    revision: current, sessionId: 'bad', idempotencyKey: 'session-malformed-01', events: [{ title: 'Bad token', allDay: false, start: '2027-04-12T10:00:00Z' }]
+    revision: current, pageContext: 'bad', idempotencyKey: 'session-malformed-01', events: [{ title: 'Bad token', allDay: false, start: '2027-04-12T10:00:00Z' }]
   }));
   assert.eq(malformed.error.code, 'INVALID_SESSION_ID');
   var missingImport = await context2.executeTool(toolDefinition(context2, 'import_ics'), toolArgs(second.app, {
@@ -219,7 +219,7 @@ test('an old undurable update cannot pass a forced numeric revision collision af
   }));
   assert.eq(firstUpdate.ok, true);
   assert.eq(firstUpdate.revision, 2);
-  var staleOriginalRequest = { revision: 2, sessionId: first.sessionId, appId: event.appId, patch: { title: 'Undurable update two' } };
+  var staleOriginalRequest = { revision: 2, pageContext: first.pageContext, appId: event.appId, patch: { title: 'Undurable update two' } };
   var secondUpdate = await context1.executeTool(toolDefinition(context1, 'update_event'), toolArgs(first.app, staleOriginalRequest));
   assert.eq(secondUpdate.ok, true);
   assert.eq(secondUpdate.revision, 3);
@@ -235,7 +235,7 @@ test('an old undurable update cannot pass a forced numeric revision collision af
   var second = boot(context2, storage, { crypto: stepOneCrypto });
   await enable(second);
   assert.eq(second.connection.actions.getRevision(), 2, 'force persisted revision one plus the smallest allowed step');
-  assert.ok(second.sessionId !== first.sessionId);
+  assert.ok(second.pageContext !== first.pageContext);
   var rejected = await context2.executeTool(toolDefinition(context2, 'update_event'), toolArgs(second.app, staleOriginalRequest));
   assert.eq(rejected.ok, false);
   assert.eq(rejected.error.code, 'STALE_SESSION');
@@ -249,7 +249,7 @@ test('page namespaces use Web Crypto getRandomValues when randomUUID is unavaila
   var context = AppHarness.createModelContext();
   var host = boot(context, null, { crypto: { getRandomValues: realCrypto.getRandomValues.bind(realCrypto) } });
   assert.eq(await enable(host), true);
-  assert.match(host.sessionId, /^doc_[0-9a-f]{32}$/);
+  assert.match(host.pageContext, /^doc_[0-9a-f]{32}$/);
 });
 
 test('secure-random unavailability disables native writes but leaves human calendar editing enabled', async function () {
@@ -257,10 +257,10 @@ test('secure-random unavailability disables native writes but leaves human calen
   var storage = AppHarness.makeStorage();
   var host = boot(context, storage, { crypto: false });
   assert.eq(await enable(host), true);
-  assert.eq(host.sessionId, null);
+  assert.eq(host.pageContext, null);
   var info = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
   assert.eq(info.ok, true);
-  assert.eq(info.sessionId, null);
+  assert.eq(info.pageContext, null);
   var denied = await context.executeTool(toolDefinition(context, 'create_events'), toolArgs(host.app, {
     revision: 0, idempotencyKey: 'no-crypto-write-01', events: [{ title: 'Agent denied', allDay: false, start: '2027-04-12T10:00:00Z' }]
   }));
@@ -307,7 +307,7 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   await host.app.adapter.connect({ actions: host.connection.actions, host: host.connection.host });
   assert.eq(context.registrations.length, 9);
 
-  var documentSession = host.sessionId;
+  var documentSession = host.pageContext;
   host.app.window.dispatchEvent(new AppHarness.FakeEvent('pagehide'));
   assert.eq(context.tools.size, 0);
   host.app.window.dispatchEvent(new AppHarness.FakeEvent('pageshow'));
@@ -315,12 +315,12 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   assert.eq(context.tools.size, 9);
   assert.eq(context.registrations.length, 18);
   var afterPageshow = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
-  assert.eq(afterPageshow.sessionId, documentSession, 'pagehide/pageshow must retain the document namespace');
+  assert.eq(afterPageshow.pageContext, documentSession, 'pagehide/pageshow must retain the document namespace');
 
   assert.eq(await host.app.adapter.setEnabled(false), true);
   assert.eq(await host.app.adapter.setEnabled(true), true);
   var afterToggle = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
-  assert.eq(afterToggle.sessionId, documentSession, 'disable/re-enable in one document keeps its namespace');
+  assert.eq(afterToggle.pageContext, documentSession, 'disable/re-enable in one document keeps its namespace');
   assert.eq(await host.app.adapter.setEnabled(false), true);
   assert.eq(context.tools.size, 0);
   await host.app.adapter.disconnect();
@@ -330,7 +330,7 @@ test('connect is idempotent; disable, disconnect, pagehide, pageshow, and reconn
   assert.eq(await host.app.adapter.setEnabled(true), true);
   assert.eq(context.tools.size, 9);
   var afterReconnect = await context.executeTool(toolDefinition(context, 'get_calendar'), toolArgs(host.app, {}));
-  assert.ok(afterReconnect.sessionId !== documentSession, 'a fresh connect gets a fresh namespace');
+  assert.ok(afterReconnect.pageContext !== documentSession, 'a fresh connect gets a fresh namespace');
 });
 
 test('supplementary Unicode schema length matches action validation', async function () {

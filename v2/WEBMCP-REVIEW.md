@@ -105,7 +105,7 @@ page 1→2→3 while writes are blocked; after reload, the restored revision 1 p
 a one-step session increment can again be 2, allowing the old second update to
 pass a numeric-only check.
 
-- `webmcp.js` now creates a fresh crypto-backed `sessionId` for each adapter
+- `webmcp.js` now creates a fresh crypto-backed `pageContext` for each adapter
   connection/document (`crypto.randomUUID()` or 128 random bits from
   `getRandomValues`). The token is not stored and is a namespace, not permission. `get_calendar` returns
   it. The schema/runtime require it for native mutations and export chunks;
@@ -126,6 +126,12 @@ pass a numeric-only check.
   Core action tests verify replay-only cannot commit an uncached create/import.
   The fake modelContext does not add tokens. The native acceptance expression now
   tags wire calls and checks a stale-session update, but was **not run** here.
+- Native follow-up: the public namespace is named `pageContext` because generic
+  `sessionId` fields were redacted by the agent client. This is not a credential.
+  Parent verified native discovery can return and echo it, cross-document
+  committed create/import replay works, same-numeric-revision stale context
+  writes reject, control-state-v2 reload stays unlocked, and the full 15-case
+  native suite passes. Final independent approval remains pending.
 - `node v2/tests/run.js` — **192 passed, 0 failed**; syntax checks and
   `git diff --check` passed. Numeric revision epochs alone are not a cross-session
   guard; the native adapter namespace supplies that boundary.

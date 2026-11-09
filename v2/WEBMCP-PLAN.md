@@ -239,7 +239,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 
 - Parent reproduced that bounded numeric revision steps alone still permit a
   stale native write after undurable updates (durable 1, live 1→2→3, reload to
-  revision 2). Added a fresh crypto-backed per-document WebMCP `sessionId`,
+  revision 2). Added a fresh crypto-backed per-document WebMCP `pageContext`,
   returned by `get_calendar`, required for native mutations and chunked exports,
   optional-but-checked on reads, stripped at the adapter boundary, and never
   persisted. No Math.random fallback: if Web Crypto is unavailable, native
@@ -257,4 +257,22 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - Verification: `node v2/tests/run.js` — **192 passed, 0 failed**; syntax checks
   and `git diff --check` passed. Session scoping, not a large numeric epoch jump,
   is the native cross-document stale-write boundary. The independent round-3
-  review and native rerun remain pending; no browser session was used here.
+  review and native rerun remained pending at that checkpoint.
+
+### Final native namespace validation
+
+- Parent reran the complete native Chrome 153 suite against control-state v2:
+  **15 checks passed**, zero failures. Also verified an unlocked reload and
+  changed per-document namespace; old-context committed create AND import replay
+  without duplicates; an old-context update with the exact current numeric
+  revision rejects (`STALE_SESSION`); uncached old-context creation rejects
+  (`STALE_REVISION`). The calendar remains at six fixture events.
+- Native tooling redacted the generic field name `sessionId` as though it were
+  an authentication credential, preventing an agent from echoing it. Renamed the
+  public wire field to **`pageContext`**, which is explicitly nonsecret, and
+  verified its exact value is discoverable and usable by the agent. Updated all
+  schemas, tests, acceptance script, and guide; behavior is otherwise unchanged.
+- Reverified trusted removal/Undo (6→5→6), browser invocation cancellation,
+  disable (zero registrations)/re-enable (nine), and zero supported-page errors.
+  Latest Chrome 138 unsupported run still loads samples and reports no errors.
+- Node regressions remain **192 passed, 0 failed**. Final review approval pending.
