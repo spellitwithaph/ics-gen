@@ -164,8 +164,9 @@ Create/import writes require an ASCII `idempotencyKey` of 8–128 characters
 (letters, digits, `.`, `_`, `:`, `-`). Generate it once per intended operation.
 Retry the **same original request**, including its original revision, key, and
 `pageContext`. JSON object property order is irrelevant; array order and values
-remain significant. A different request with a retained key returns
-`IDEMPOTENCY_CONFLICT`.
+remain significant. In the current page session, a different request with a
+retained key returns `IDEMPOTENCY_CONFLICT`. A mismatched stale-session request
+returns `STALE_REVISION` instead; it cannot create or import new events.
 
 A replay returns `replayed: true` and the **original response revision**. After
 a reload or reconnect, retry only by sending that unchanged original request

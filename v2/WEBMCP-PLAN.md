@@ -12,7 +12,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - [x] 2. Integrate UI with shared mutation/commit boundary, persistence, render/status/undo. Preserve human drafts, UID, complex recurrence/reminders, restored-data lock, and the 200-event cap. Reads never render/save. Persist opaque IDs with backward-compatible restore. All mutation paths invalidate stale revisions/approvals.
 - [x] 3. Imperative WebMCP adapter and browser-visible status/privacy/confirmation: nine primary tools (`get_calendar`, `list_events`, `get_event`, `create_events`, `update_event`, `remove_events`, `import_ics`, `export_ics`, `set_calendar_options`), safe annotations, current `document.modelContext` API, initialize after restore, feature detection, safe registration cleanup/cancellation, no cross-origin exposure. Destructive approval must be a real user action tied to exact operation and revision; no agent-set confirmation boolean. No event text in tool descriptions. Download may remain a human output action; generated ICS must be available directly to agents.
 - [x] 4. Regression and browser acceptance coverage: action/adapter contracts, UI parity, unsupported browser, discovery/actual API invocation where runtime permits, invalid inputs causing no partial mutation, duplicate UIDs/retries/stale state/DST/import limits/persistence failure/cancellation. Independently parse exported ICS. Include repeatable headed Chrome/DevTools MCP testing instructions and natural-language scenarios.
-- [ ] 5. Documentation, independent sequential review, fixes, final clean committed branch. Bump README `Last updated` UTC timestamp on every implementation/docs commit. Report real test results and explicitly distinguish mocked adapter tests from native WebMCP browser verification.
+- [x] 5. Documentation, independent sequential review, fixes, final clean committed branch. Bump README `Last updated` UTC timestamp on every implementation/docs commit. Report real test results and explicitly distinguish mocked adapter tests from native WebMCP browser verification.
 
 ## Contracts and safety requirements
 
@@ -275,4 +275,23 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - Reverified trusted removal/Undo (6→5→6), browser invocation cancellation,
   disable (zero registrations)/re-enable (nine), and zero supported-page errors.
   Latest Chrome 138 unsupported run still loads samples and reports no errors.
-- Node regressions remain **192 passed, 0 failed**. Final review approval pending.
+- Node regressions remain **192 passed, 0 failed**.
+
+### Completion — 2026-11-09
+
+- Independent GPT-6 Luna xhigh review: **APPROVE**, after checking the exact
+  undurable-revision collision, page-context validation, retained replay-only
+  exception, and fail-closed secure-randomness behavior. No major findings remain.
+  Applied its minor current-session vs stale-session retry-error clarification.
+- User/agent guide complete: `v2/WEBMCP.md`, covering contracts, privacy,
+  trusted approval, browser setup, observable native calls, repeatable acceptance
+  scenarios, unsupported operation, and explicit limitations. README links it.
+- All five implementation milestones complete. Automated regressions:
+  **192 passed, 0 failed**. Latest native Chrome 153 run: **15 passed, 0 failed**
+  plus cross-reload/namespace/replay/approval/Undo/cancellation/lifecycle checks;
+  latest unsupported Chrome 138 run retained normal UI with zero page errors.
+- Natural-language testing with the user's chosen agent/model and final human
+  pre-merge testing remain intentional release gates, not claimed as completed.
+  Chrome DevTools MCP and Inspector alternatives are documented, not installed.
+- Changes remain on `feature/v2-webmcp`; no main edits, worktrees, push, merge,
+  or deployment. Stable v1 source is untouched; README is shared documentation.

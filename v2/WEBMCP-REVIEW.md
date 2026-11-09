@@ -131,7 +131,19 @@ pass a numeric-only check.
   Parent verified native discovery can return and echo it, cross-document
   committed create/import replay works, same-numeric-revision stale context
   writes reject, control-state-v2 reload stays unlocked, and the full 15-case
-  native suite passes. Final independent approval remains pending.
+  native suite passes. Final independent approval followed below.
 - `node v2/tests/run.js` — **192 passed, 0 failed**; syntax checks and
   `git diff --check` passed. Numeric revision epochs alone are not a cross-session
   guard; the native adapter namespace supplies that boundary.
+
+## Final independent verdict — APPROVE (2026-11-09)
+
+The reviewer verified that the deterministic two-undurable-update collision is
+rejected with `STALE_SESSION`, the adapter validates/strips `pageContext`, old
+create/import requests can only replay retained commits, and secure-randomness
+failure closes native writes. No major regression found. Guide accuracy approved;
+its minor retry-error clarification has been applied.
+
+Reviewer verification: **192 passed, 0 failed**, clean diff checks and working
+tree. Native Chrome results remain explicitly parent-run evidence. No v1 source
+changes beyond shared README documentation.
