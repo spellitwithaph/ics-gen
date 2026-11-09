@@ -71,4 +71,28 @@ Showing 1 of 107 activities (limited to 1)
 1. **Committed service settings:** v5 now saves exact `{name, desc, filename, includeVtimezone}` alongside events and control state in the same envelope, while mirroring the legacy name/filename fields. Restore validates exact setting fields, Unicode code-point maxima (200/1000/100), controls, and alias consistency before trusting the envelope. The v2 UI maxlengths now match the service bounds, and restore preserves exact values without whitespace normalization; the separate VTIMEZONE key remains a v1–v4 compatibility path/preference mirror. Only absent/null and empty optional name/description fingerprint values canonicalize together; actual whitespace or nonempty changes remain distinct. Tests cover max-length Unicode settings, multiline descriptions, leading/trailing whitespace, name-only patches, invalid-setting lock/payload preservation, and VTIMEZONE preference-write failure while event data restores.
 2. **Bounded reload revisions:** trusted persisted revisions advance monotonically by a secure random step no greater than 65,536, preventing the prior 2^52-per-reload exhaustion. Missing/invalid/undurable envelopes bootstrap with a fresh 52-bit epoch; malformed empty v5 data therefore cannot expose revision zero, and exhausted revisions lock safely. A 100-reload test verifies monotonicity, the step bound, no lock/exhaustion, and retry replay; malformed and exhausted empty-envelope tests verify revision-zero rejection.
 
-- **Verification by the follow-up fixer:** `node v2/tests/run.js` — **182 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. No native browser test was run. Independent round-2 review and the WebMCP guide remain pending.
+- **Verification by the follow-up fixer:** `node v2/tests/run.js` — **182 passed, 0 failed**; JavaScript syntax checks and `git diff --check` passed. No native browser test was run. Independent round-2 review and the WebMCP guide were pending at this checkpoint.
+
+## Independent round-2 review and resolutions
+
+The reviewer confirmed all nine original findings resolved, but requested changes
+for saved-control integrity: its fingerprint covered calendar/settings only, so
+changing a saved replay app ID or revision did not invalidate the checksum.
+It also found that replay warnings omitted final host persistence warnings.
+
+- Control state is now **version 2**. The integrity checksum includes the entire
+  canonical transaction: calendar, settings, revision, operation keys, original
+  JSON requests, and replay responses. Duplicate event IDs within a replay are
+  rejected. Saved ID/revision tampering locks restore and preserves the payload.
+  The checksum detects corruption; it is not authentication against same-origin
+  code that can already modify localStorage or the live page.
+- Final host warnings are copied into the replay cache for both create/import.
+  Tests cover warning-bearing in-session retries and persistence after recovery.
+  This test also exposed an imported all-day event with no DTEND: replay
+  validation now computes its effective default end through the generator,
+  matching the original result rather than treating the absent end as null.
+- The low-severity HTML maxlength/code-point ergonomics difference remains:
+  native HTML maxlength uses UTF-16 units; API/runtime bounds use Unicode code
+  points. Valid API settings still persist and display without truncation.
+- Parent verification: **186 passed, 0 failed**, with `git diff --check` clean.
+  A final targeted reviewer check and the guide remain pending.

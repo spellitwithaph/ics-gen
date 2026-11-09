@@ -525,6 +525,67 @@ test('an unpersisted action cannot be retried against the old saved revision aft
   assert.eq((await list(reloaded.app, reloaded.connection)).length, 1);
 });
 
+test('tampered replay IDs lock restore and preserve the original saved payload', async function () {
+  var storage = AppHarness.makeStorage();
+  var writer = boot(storage);
+  var made = await tool(writer.app, writer.connection, 'create_events', {
+    revision: 0, idempotencyKey: 'integrity-replay-ids', events: [serviceEvent('One'), serviceEvent('Two')]
+  });
+  assert.eq(made.ok, true);
+  var damaged = JSON.parse(storage.getItem('ics-gen-v2'));
+  damaged.controlState.entries[0].response.created[0].appId = damaged.controlState.entries[0].response.created[1].appId;
+  var raw = JSON.stringify(damaged);
+  storage.setItem('ics-gen-v2', raw);
+  var restored = boot(storage);
+  var info = await tool(restored.app, restored.connection, 'get_calendar', {});
+  assert.eq(info.runtime.storage.locked, true);
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+  assert.eq((await list(restored.app, restored.connection)).length, 2);
+});
+
+test('tampered saved revision is detected even without replay entries', async function () {
+  var storage = AppHarness.makeStorage();
+  var writer = boot(storage);
+  submitTitle(writer.app, 'Human event');
+  var damaged = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.eq(damaged.controlState.revision, 1);
+  assert.eq(damaged.controlState.entries.length, 0);
+  damaged.controlState.revision = 0;
+  var raw = JSON.stringify(damaged);
+  storage.setItem('ics-gen-v2', raw);
+  var restored = boot(storage);
+  assert.eq((await tool(restored.app, restored.connection, 'get_calendar', {})).runtime.storage.locked, true);
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+});
+
+test('retried creates and imports preserve final persistence warnings', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  storage.failWrites = true;
+  var args = { revision: 0, idempotencyKey: 'warning-replay-create', events: [serviceEvent('Undurable create')] };
+  var created = await tool(host.app, host.connection, 'create_events', args);
+  assert.ok(created.warnings.length > 0);
+  var replay = await tool(host.app, host.connection, 'create_events', args);
+  assert.eq(replay.replayed, true);
+  assert.deep(replay.warnings, created.warnings);
+  var importedArgs = {
+    revision: created.revision, idempotencyKey: 'warning-replay-import', mode: 'append',
+    text: 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:warning-fixture\r\nDTSTART;VALUE=DATE:20270101\r\nSUMMARY:Import warning fixture\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
+  };
+  var imported = await tool(host.app, host.connection, 'import_ics', importedArgs);
+  assert.eq(imported.ok, true);
+  var importReplay = await tool(host.app, host.connection, 'import_ics', importedArgs);
+  assert.eq(importReplay.replayed, true);
+  assert.deep(importReplay.warnings, imported.warnings);
+  storage.failWrites = false;
+  submitTitle(host.app, 'Save retry history after recovery');
+  var restored = boot(storage);
+  assert.eq((await tool(restored.app, restored.connection, 'get_calendar', {})).runtime.storage.locked, false);
+  var persistedReplay = await tool(restored.app, restored.connection, 'create_events', args);
+  assert.eq(persistedReplay.replayed, true);
+  assert.eq(JSON.stringify(persistedReplay.warnings), JSON.stringify(created.warnings));
+});
+
 test('pasted multibyte ICS over 2 MiB UTF-8 is rejected before changing calendar state', async function () {
   var storage = AppHarness.makeStorage();
   var host = boot(storage);

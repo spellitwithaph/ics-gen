@@ -744,7 +744,7 @@
         if (replayEntry) {
           idempotency = idempotency.slice();
           idempotency.push(replayEntry);
-          while (idempotency.length > MAX_IDEMPOTENCY_ENTRIES || utf8Length(JSON.stringify({ version: 1, revision: revision, fingerprint: controlFingerprint(), entries: idempotency })) > MAX_CONTROL_STATE_BYTES) idempotency.shift();
+          while (idempotency.length > MAX_IDEMPOTENCY_ENTRIES || utf8Length(JSON.stringify({ version: 2, revision: revision, fingerprint: controlFingerprint(revision, idempotency), entries: idempotency })) > MAX_CONTROL_STATE_BYTES) idempotency.shift();
           if (idempotency.indexOf(replayEntry) < 0) error('IDEMPOTENCY_LIMIT', 'Retry-protection state could not be retained within its bounded size.');
         }
         if (commitHook) {
@@ -841,14 +841,21 @@
       if (!plainObject(response) || response.ok !== true || response.revision !== payload.revision + 1 || response.revision > storedRevision || !Array.isArray(response.warnings)) {
         error('INVALID_CONTROL_STATE', 'A saved idempotency response is invalid.');
       }
-      var warnings = boundedArray(response.warnings, 'controlState.response.warnings', 120).map(function (w) { return safeWarning(string(w, 'controlState.response.warning', 300, { allowControls: true })); });
+      var warnings = boundedArray(response.warnings, 'controlState.response.warnings', 140).map(function (w) { return safeWarning(string(w, 'controlState.response.warning', 300, { allowControls: true })); });
+      var responseIds = Object.create(null);
+      function uniqueSummary(item) {
+        var summary = sanitizeSummary(item);
+        if (responseIds[summary.appId]) error('INVALID_CONTROL_STATE', 'Saved replay event IDs must be unique within each operation.');
+        responseIds[summary.appId] = true;
+        return summary;
+      }
       if (op === 'create_events') {
         record(payload, 'controlState.payload', ['revision', 'idempotencyKey', 'events'], ['revision', 'idempotencyKey', 'events']);
         var specs = boundedArray(payload.events, 'controlState.payload.events', MAX_EVENTS, 1);
         var normalized = specs.map(function (spec) { return normalizeEvent(spec, 'controlState.payload.event', true); });
         if (!Array.isArray(response.created) || response.created.length !== specs.length) error('INVALID_CONTROL_STATE', 'A saved create response has the wrong event count.');
         var created = response.created.map(function (item, index) {
-          var old = sanitizeSummary(item);
+          var old = uniqueSummary(item);
           var candidate = new ICS.VEvent(optionsFromNormalized(normalized[index]));
           if (old.title !== candidate.options.title || old.allDay !== candidate.allDay || old.start !== eventDateToJson(candidate.start, candidate.allDay) ||
               old.end !== (candidate.end ? eventDateToJson(candidate.end, candidate.allDay) : null) ||
@@ -874,10 +881,11 @@
         error('INVALID_CONTROL_STATE', 'A saved import response does not match a complete parse of its request.');
       }
       var events = response.events.map(function (item, index) {
-        var summary = sanitizeSummary(item), source = parsedEvents[index];
+        var summary = uniqueSummary(item), source = parsedEvents[index];
         var expectedTitle = typeof source.title === 'string' && source.title.trim() ? source.title : 'Untitled event';
         var expectedStart = source.allDay ? dateString(source.start) : source.start.toISOString();
-        var expectedEnd = source.end ? (source.allDay ? dateString(source.end) : source.end.toISOString()) : null;
+        var effective = new ICS.VEvent({ title: expectedTitle, allDay: !!source.allDay, start: source.start, end: source.end });
+        var expectedEnd = effective.end ? eventDateToJson(effective.end, effective.allDay) : null;
         if (source.floating || summary.title !== safeWarning(expectedTitle) || summary.allDay !== !!source.allDay ||
             summary.start !== expectedStart || summary.end !== expectedEnd ||
             (source.uid && summary.uid !== safeWarning(ICS.escapeText(source.uid))) ||
@@ -903,14 +911,19 @@
       return entry;
     }
     function controlStateSnapshot() {
-      var state = { version: 1, revision: revision, fingerprint: controlFingerprint(), entries: idempotency.map(function (entry) {
+      var state = { version: 2, revision: revision, fingerprint: controlFingerprint(revision, idempotency), entries: idempotency.map(function (entry) {
         return { op: entry.op, key: entry.key, payload: entry.payload, response: JSON.parse(JSON.stringify(entry.response)) };
       }) };
       if (utf8Length(JSON.stringify(state)) > MAX_CONTROL_STATE_BYTES) error('CONTROL_STATE_LIMIT', 'Saved retry-protection state exceeds its bounded size.');
       return state;
     }
-    function controlFingerprint() {
-      var source = JSON.stringify({ calendar: calendarFingerprint(), settings: settingsSnapshot(currentSettings()) });
+    function controlFingerprint(storedRevision, entries) {
+      /* Detect corruption of the whole saved transaction, not just its calendar.
+       * This is an integrity checksum, not authentication against same-origin code. */
+      var source = canonicalJson({ calendar: calendarFingerprint(), settings: settingsSnapshot(currentSettings()),
+        version: 2, revision: storedRevision, entries: entries.map(function (entry) {
+          return { op: entry.op, key: entry.key, payload: JSON.parse(entry.payload), response: entry.response };
+        }) });
       var a = 2166136261, b = 2246822519;
       for (var i = 0; i < source.length; i++) {
         var c = source.charCodeAt(i);
@@ -977,6 +990,7 @@
       var warnings = commit('create_events', next, null, idsNew, null, replayEntry);
       response.revision = revision;
       response.warnings = warnings;
+      replayEntry.response.warnings = warnings.slice();
       return response;
     };
     handlers.update_event = async function (args, context) {
@@ -1112,6 +1126,7 @@
       var hostWarnings = commit(operation, next, null, addedIds, approval, replayEntry);
       response.revision = revision;
       response.warnings = warnings.concat(hostWarnings);
+      replayEntry.response.warnings = response.warnings.slice();
       return response;
     };
     handlers.export_ics = function (args) {
@@ -1219,10 +1234,10 @@
       },
       exportControlState: function () { return controlStateSnapshot(); },
       importControlState: function (state, revisionOverride) {
-        if (!plainObject(state) || Object.keys(state).sort().join(',') !== 'entries,fingerprint,revision,version' || state.version !== 1 ||
+        if (!plainObject(state) || Object.keys(state).sort().join(',') !== 'entries,fingerprint,revision,version' || state.version !== 2 ||
             !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.fingerprint !== 'string' || !/^cal-[0-9a-f]{16}$/.test(state.fingerprint) ||
             !Array.isArray(state.entries) || state.entries.length > MAX_IDEMPOTENCY_ENTRIES) throw new TypeError('Invalid saved action control state.');
-        if (state.fingerprint !== controlFingerprint()) throw new TypeError('Saved action control state does not match the restored calendar.');
+        if (state.fingerprint !== controlFingerprint(state.revision, state.entries)) throw new TypeError('Saved action control state does not match the restored calendar, revision, or retry history.');
         if (utf8Length(JSON.stringify(state)) > MAX_CONTROL_STATE_BYTES) throw new TypeError('Saved action control state exceeds its size limit.');
         var imported = [], seen = Object.create(null);
         state.entries.forEach(function (entry) {

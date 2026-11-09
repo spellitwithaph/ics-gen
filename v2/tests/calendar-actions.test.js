@@ -675,7 +675,7 @@ test('persisted idempotency control state is bounded by count and serialized siz
     revision = result.revision;
   }
   var state = h.service.exportControlState();
-  assert.eq(state.version, 1);
+  assert.eq(state.version, 2);
   assert.eq(state.revision, revision);
   assert.eq(state.entries.length, 32);
   assert.ok(Actions.utf8Length(JSON.stringify(state)) <= 3 * 1024 * 1024);

@@ -216,3 +216,19 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   canonicalizes object keys recursively (array order remains significant),
   including older persisted payload strings. Different values still conflict.
 - Added restored/non-restored retry regressions: **183 passed, 0 failed**.
+- Parent native verification after canonicalization: exact cross-client,
+  cross-reload retry replays without duplicates; old revisions fail; metadata
+  remains unlocked and preserved; invalid ICS dates are rejected; emoji chunk
+  boundaries advance/reject appropriately; trusted removal/Undo, browser cancel,
+  disable/re-enable, and zero page errors all reverified.
+
+### Independent round-2 review fixes
+
+- Reviewer confirmed all nine round-1 issues fixed, then identified incomplete
+  control-state integrity. Control state v2 now checksums calendar, settings,
+  revision, and canonical replay entries, and validates unique per-operation IDs.
+  Tampered saved replay IDs/revisions lock without overwriting saved payloads.
+- Final persistence warnings are retained in create/import replays. Also fixed
+  validation of an imported all-day event's implicit next-day end during replay.
+- **186 passed, 0 failed** after added integrity/replay regression coverage.
+  See `v2/WEBMCP-REVIEW.md` for details; final targeted review and guide pending.
