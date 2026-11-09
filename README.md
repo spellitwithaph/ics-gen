@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T18:22:15Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T18:22:43Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -69,11 +69,12 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
   controls still live on that panel), and an invite-style card at the top of
   the list panel summarizing the next event (the earliest one).
 
-The v2 libraries ship with the repo's zero-dependency Node test suite: 108
-passing tests covering the generator (option validation, escaping and folding,
-time-zone conversion, VTIMEZONE emission, `TRANSP`/`PRIORITY`, `updateEvent`)
-and the parser (round trips, warnings, and zone fallbacks). Run it from the
-repo root:
+The v2 libraries and shared action service ship with the repo's zero-dependency
+Node test suite: 139 passing tests covering generator/parser behavior plus
+validated calendar actions (atomic batches, duplicate UIDs, stable IDs, stale
+revisions, retries, strict dates and DST folds/gaps, advanced patch preservation,
+import limits/warnings, cancellation, host failures, and bounded ICS export).
+Run it from the repo root:
 
 ```bash
 node v2/tests/run.js
