@@ -111,6 +111,16 @@
     return p === Object.prototype || p === null;
   }
   function safeKey(k) { return k !== '__proto__' && k !== 'prototype' && k !== 'constructor'; }
+  function canonicalJson(value) {
+    function ordered(node) {
+      if (Array.isArray(node)) return node.map(ordered);
+      if (!node || typeof node !== 'object') return node;
+      var out = Object.create(null);
+      Object.keys(node).sort().forEach(function (key) { out[key] = ordered(node[key]); });
+      return out;
+    }
+    return JSON.stringify(ordered(value));
+  }
   function validateJson(value, path, depth) {
     path = path || '$'; depth = depth || 0;
     if (depth > 12) error('INVALID_INPUT', path + ' is nested too deeply.');
@@ -879,16 +889,16 @@
       return { ok: true, revision: response.revision, mode: mode, imported: response.imported, replaced: response.replaced, events: events, warnings: warnings };
     }
     function idempotentLookup(op, key, payload) {
-      var serialized = JSON.stringify(payload);
+      var serialized = canonicalJson(payload);
       var old = idempotency.find(function (x) { return x.op === op && x.key === key; });
       if (!old) return null;
-      if (old.payload !== serialized) error('IDEMPOTENCY_CONFLICT', 'This idempotencyKey was already used with different input.');
+      if (canonicalJson(JSON.parse(old.payload)) !== serialized) error('IDEMPOTENCY_CONFLICT', 'This idempotencyKey was already used with different input.');
       var replay = sanitizeReplay(old.op, old.payload, old.response, old.key, revision);
       replay.replayed = true;
       return replay;
     }
     function prepareIdempotency(op, key, payload, response) {
-      var entry = { op: op, key: key, payload: JSON.stringify(payload), response: JSON.parse(JSON.stringify(response)) };
+      var entry = { op: op, key: key, payload: canonicalJson(payload), response: JSON.parse(JSON.stringify(response)) };
       if (utf8Length(JSON.stringify(entry)) > MAX_CONTROL_STATE_BYTES) error('IDEMPOTENCY_LIMIT', 'This request is too large to retain safely for retry protection.');
       return entry;
     }

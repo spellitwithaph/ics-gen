@@ -206,3 +206,13 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - Verification: `node v2/tests/run.js` — **182 passed, 0 failed**; syntax checks
   and `git diff --check` passed. Native browser tests were not rerun. No guide,
   merge, push, worktree, or other agent was used.
+
+### Native retry follow-up
+
+- Parent reran the 15-case native suite successfully after the persistence fixes,
+  and verified long Unicode metadata and multiline description survive reload
+  with storage unlocked. A native retry via a different client exposed JSON
+  object property order affecting idempotency matching. Request equality now
+  canonicalizes object keys recursively (array order remains significant),
+  including older persisted payload strings. Different values still conflict.
+- Added restored/non-restored retry regressions: **183 passed, 0 failed**.

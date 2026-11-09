@@ -95,6 +95,32 @@ test('idempotent creation replays before stale-revision checks and rejects key r
   errorCode(await h.service.create_events(addArgs(0, [event('Different')], 'retry-create-1')), 'IDEMPOTENCY_CONFLICT');
 });
 
+test('retry matching ignores JSON object key order, including restored payloads', async function () {
+  var h = harness();
+  var first = await h.service.create_events({ revision: 0, idempotencyKey: 'unordered-retry-001', events: [{
+    title: 'Ordered', allDay: false, start: { date: '2027-03-02', time: '09:00', timeZone: 'America/New_York' }, durationMinutes: 60
+  }] });
+  assert.eq(first.ok, true);
+  var reordered = { events: [{ durationMinutes: 60, start: { timeZone: 'America/New_York', time: '09:00', date: '2027-03-02' }, allDay: false, title: 'Ordered' }], idempotencyKey: 'unordered-retry-001', revision: 0 };
+  var replay = await h.service.create_events(reordered);
+  assert.eq(replay.replayed, true);
+  assert.eq(replay.created[0].appId, first.created[0].appId);
+  var state = h.service.exportControlState();
+  /* Saved v5 entries written before canonicalization may use any key order. */
+  state.entries[0].payload = JSON.stringify({ idempotencyKey: 'unordered-retry-001', events: [{
+    start: { time: '09:00', timeZone: 'America/New_York', date: '2027-03-02' }, title: 'Ordered', durationMinutes: 60, allDay: false
+  }], revision: 0 });
+  var restored = harness({ calendar: h.calendar });
+  restored.service.importIdentities(h.service.exportIdentities());
+  restored.service.importControlState(state);
+  var afterReload = await restored.service.create_events(reordered);
+  assert.eq(afterReload.replayed, true);
+  assert.eq(h.calendar.events.length, 1);
+  var changed = JSON.parse(JSON.stringify(reordered));
+  changed.events[0].title = 'Different';
+  errorCode(await restored.service.create_events(changed), 'IDEMPOTENCY_CONFLICT');
+});
+
 test('rejects stale revisions on writes without touching the calendar', async function () {
   var h = harness();
   await h.service.create_events(addArgs(0, [event('A')]));
