@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs in the browser** — bu
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T19:47:47Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T19:54:43Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -56,8 +56,9 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
   replace show bounded event previews and require a trusted user confirmation
   tied to the reviewed revision; approval expires and can be cancelled. Agent
   removals/replacements expose a safe Undo. Mock API tests cover registration,
-  discovery, lifecycle, errors, cancellation, and privacy; native browser support
-  has not been verified.
+  discovery, lifecycle, errors, cancellation, and privacy. Native discovery and
+  execution were verified in Chrome for Testing 153.0.8010.12; unsupported
+  Chrome 138 retains the normal calendar UI. See `v2/WEBMCP-PLAN.md` for results.
 - **Persistence** — events, opaque app IDs, calendar name, download filename,
   and VTIMEZONE preference are saved in the browser's localStorage, so identity
   and state survive reloads. Saved data is treated as untrusted: an unreadable

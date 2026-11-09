@@ -11,7 +11,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - [x] 1. Shared actions and tests: read calendar/list/get; atomic batch creation, patch update, removal, preview/append/replace ICS import, bounded/chunkable ICS export, calendar options; stable opaque event IDs separate from ICS UID; runtime validation; explicit dates/zones/DST; revision checks; idempotency; cancellation; import warnings and limits.
 - [x] 2. Integrate UI with shared mutation/commit boundary, persistence, render/status/undo. Preserve human drafts, UID, complex recurrence/reminders, restored-data lock, and the 200-event cap. Reads never render/save. Persist opaque IDs with backward-compatible restore. All mutation paths invalidate stale revisions/approvals.
 - [x] 3. Imperative WebMCP adapter and browser-visible status/privacy/confirmation: nine primary tools (`get_calendar`, `list_events`, `get_event`, `create_events`, `update_event`, `remove_events`, `import_ics`, `export_ics`, `set_calendar_options`), safe annotations, current `document.modelContext` API, initialize after restore, feature detection, safe registration cleanup/cancellation, no cross-origin exposure. Destructive approval must be a real user action tied to exact operation and revision; no agent-set confirmation boolean. No event text in tool descriptions. Download may remain a human output action; generated ICS must be available directly to agents.
-- [ ] 4. Regression and browser acceptance coverage: action/adapter contracts, UI parity, unsupported browser, discovery/actual API invocation where runtime permits, invalid inputs causing no partial mutation, duplicate UIDs/retries/stale state/DST/import limits/persistence failure/cancellation. Independently parse exported ICS. Include repeatable headed Chrome/DevTools MCP testing instructions and natural-language scenarios.
+- [x] 4. Regression and browser acceptance coverage: action/adapter contracts, UI parity, unsupported browser, discovery/actual API invocation where runtime permits, invalid inputs causing no partial mutation, duplicate UIDs/retries/stale state/DST/import limits/persistence failure/cancellation. Independently parse exported ICS. Include repeatable headed Chrome/DevTools MCP testing instructions and natural-language scenarios.
 - [ ] 5. Documentation, independent sequential review, fixes, final clean committed branch. Bump README `Last updated` UTC timestamp on every implementation/docs commit. Report real test results and explicitly distinguish mocked adapter tests from native WebMCP browser verification.
 
 ## Contracts and safety requirements
@@ -130,7 +130,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   `document.modelContext`; native browser verification is milestone 4.
 - Milestones 4–5 remain pending.
 
-### Milestone 4 — validation in progress
+### Milestone 4 — native browser validation
 
 - Native discovery/invocation works in local **Chrome for Testing 153.0.8010.12**
   through agent-browser's WebMCP commands (no injected modelContext mock).
@@ -140,5 +140,32 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   a replacement wall-time object's zone. Fixed patch normalization to replace
   the inherited zone while still rejecting an explicitly conflicting patch;
   added regression coverage. **158 passed, 0 failed** after this fix.
-- The installed regular Chrome 138 does not expose WebMCP: unsupported status
-  is shown and the normal UI remains available.
+- Added a repeatable native acceptance expression in
+  `v2/tests/native-webmcp-acceptance.js`: **15 browser checks passed**. All
+  calendar operations use actual `document.modelContext` discovery/execution;
+  none invoke the private action service or inject an API mock. Covers four
+  meetings across DST, reminders/multiline text, retry safety, pagination,
+  wall-time updates, stale/invalid operations, DST gap/fold rejection, options,
+  chunked export independently parsed, import preview/append, duplicate UIDs,
+  and visible/persisted state parity.
+- Additional native agent-browser invocations verified: trusted removal and
+  Undo (6→5→6), rejected cancellation, browser-level invocation cancellation,
+  intervening tool mutation revoking pending approval, unsaved human draft
+  preservation, disable (zero tools)/re-enable (exactly nine), trusted replacement
+  and Undo (6→1→6), synthetic `.click()` unable to approve, modal Tab cycling,
+  and stable app ID/UID after reload. Reload correctly requires fresh opt-in.
+- Both supported and unsupported browser runs reported **zero page errors**.
+  Installed regular **Chrome 138.0.7204.184** does not expose WebMCP: access is
+  disabled, the unsupported status is shown, and human sample loading still
+  creates three events. Also checked the 390px mobile viewport for overflow.
+- Added optional zero-dependency `v2/tests/serve.js`, bound to loopback with
+  `Cache-Control: no-store`, to avoid stale cached JS during iterative testing.
+  An earlier reload against Python's default static server retained an old
+  script; the native acceptance run used the new no-store server and verified
+  the wall-time fix. This is test infrastructure, not a production dependency.
+- Native Chrome 153 expects JSON-string tool arguments and returns serialized
+  JSON. The acceptance expression selects that form for pre-155 browsers and
+  object arguments for newer Chrome, without retrying a mutation.
+- Local evidence screenshots/receipts are in ignored `./tmp/`; no fixture data
+  or screenshots are deployed. No merge/push performed. Documentation and
+  independent review remain milestone 5.
