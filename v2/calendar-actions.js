@@ -14,8 +14,11 @@
  *   the host update UI/persist/status in its existing commit path. It may return
  *   {warnings:[...]} for persistence warnings. It must not mutate the calendar.
  *   `runHostMutation` is intentionally not one of the agent-facing operations.
- *   A throw rolls the core mutation back. Keep rendering/storage failures as
- *   warnings rather than throwing after partially persisting.
+ *   `exportControlState()` / `importControlState(state, revisionOverride)` are
+ *   private host persistence hooks; commit callbacks can save the staged replay
+ *   record beside the calendar in the same envelope. Restore validates control
+ *   state against the restored calendar. A throw rolls core state back; storage
+ *   warnings remain explicit so the app can use a fresh session revision.
  * - `authorizeDestructive(request)` is a private host capability, never an
  *   action argument. It must obtain real user approval for the exact operation
  *   and revision, and resolve to true only after approval. No agent-supplied
@@ -43,8 +46,11 @@
  * {ok:false, error:{code,message,details?,currentRevision}}. Action reads do
  * not render, save, mutate, or advance revision. Maxima are intentionally
  * shared with the UI: 200 events, 2 MiB ICS text/export, bounded records and
- * page/chunk sizes. Export offsets are UTF-16 code-unit offsets; chunks never
- * split surrogate pairs, and every chunk requires the same revision.
+ * page/chunk sizes. String maxima count Unicode code points; ICS import/export
+ * limits count UTF-8 bytes. Export offsets are UTF-16 code-unit offsets; a
+ * limit-1 request at a pair's high surrogate returns both code units (the only
+ * case that may exceed limit), while an offset at the low surrogate is rejected.
+ * Every chunk requires the same revision.
  */
 (function (root, factory) {
   'use strict';
@@ -66,6 +72,7 @@
   var MAX_EXPORT_CHUNK = 65536;
   var MAX_IMPORT_WARNINGS = 100;
   var MAX_IDEMPOTENCY_ENTRIES = 32;
+  var MAX_CONTROL_STATE_BYTES = 3 * 1024 * 1024;
   var ALLOWED_EVENT_KEYS = [
     'title', 'allDay', 'start', 'end', 'durationMinutes', 'timezone', 'uid',
     'description', 'location', 'url', 'status', 'categories', 'rrule',
@@ -142,17 +149,18 @@
   function string(value, path, max, opts) {
     opts = opts || {};
     if (typeof value !== 'string') error('INVALID_INPUT', path + ' must be a string.');
-    if (value.length > max) error('LIMIT_EXCEEDED', path + ' must be at most ' + max + ' characters.');
     if (opts.allowTextControls) {
       if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' contains unsupported control characters.');
     } else if (!opts.allowControls && /[\u0000-\u001f\u007f]/.test(value)) error('INVALID_INPUT', path + ' must not contain control characters.');
-    for (var i = 0; i < value.length; i++) {
+    var codePoints = 0;
+    for (var i = 0; i < value.length; i++, codePoints++) {
       var code = value.charCodeAt(i);
       if (code >= 0xd800 && code <= 0xdbff) {
         if (i + 1 >= value.length || value.charCodeAt(i + 1) < 0xdc00 || value.charCodeAt(i + 1) > 0xdfff) error('INVALID_INPUT', path + ' contains an unpaired Unicode surrogate.');
         i++;
       } else if (code >= 0xdc00 && code <= 0xdfff) error('INVALID_INPUT', path + ' contains an unpaired Unicode surrogate.');
     }
+    if (codePoints > max) error('LIMIT_EXCEEDED', path + ' must be at most ' + max + ' characters.');
     return value;
   }
   function boundedArray(value, path, max, min) {
@@ -165,13 +173,19 @@
     var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
     if (!m) error('INVALID_DATE', path + ' must use YYYY-MM-DD.');
     var y = +m[1], mo = +m[2], d = +m[3];
-    if (y < 1 || mo < 1 || mo > 12 || d < 1) error('INVALID_DATE', path + ' is not a real calendar date.');
+    if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1) error('INVALID_DATE', path + ' is not a real calendar date.');
     var days = [31, (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     if (d > days[mo - 1]) error('INVALID_DATE', path + ' is not a real calendar date.');
     return { year: y, month: mo, day: d };
   }
-  function dateString(p) { return p.year + '-' + pad2(p.month) + '-' + pad2(p.day); }
+  function dateString(p) {
+    supportedDateYear(p && p.year, 'date');
+    return ('0000' + p.year).slice(-4) + '-' + pad2(p.month) + '-' + pad2(p.day);
+  }
   function pad2(n) { return n < 10 ? '0' + n : String(n); }
+  function supportedDateYear(year, path) {
+    if (!Number.isInteger(year) || year < 1 || year > 9999) error('INVALID_DATE', path + ' must be within years 0001–9999.');
+  }
   function partsDate(p) {
     var d = new Date(0);
     d.setUTCHours(0, 0, 0, 0);
@@ -200,7 +214,7 @@
       t -= sign * (oh * 60 + om) * 60000;
     }
     var d = new Date(t);
-    if (!Number.isFinite(d.getTime())) error('INVALID_DATE_TIME', path + ' is outside the supported date range.');
+    if (!Number.isFinite(d.getTime()) || d.getUTCFullYear() < 1 || d.getUTCFullYear() > 9999) error('INVALID_DATE_TIME', path + ' is outside supported years 0001–9999.');
     return d;
   }
   function wallParts(value, path) {
@@ -239,8 +253,9 @@
           p.hour === w.hour && p.minute === w.minute && p.second === w.second &&
           !matches.some(function (x) { return x.getTime() === candidate.getTime(); })) matches.push(candidate);
     });
+    matches = matches.filter(function (candidate) { return candidate.getUTCFullYear() >= 1 && candidate.getUTCFullYear() <= 9999; });
     matches.sort(function (a, b) { return a.getTime() - b.getTime(); });
-    if (!matches.length) error('DST_GAP', path + ' is a nonexistent wall time in ' + w.zone + '.');
+    if (!matches.length) error('DST_GAP', path + ' is nonexistent or outside supported years 0001–9999 in ' + w.zone + '.');
     if (matches.length > 1 && !w.disambiguation) error('DST_FOLD', path + ' occurs twice in ' + w.zone + '; set disambiguation to earlier or later.');
     if (matches.length > 1) return w.disambiguation === 'later' ? matches[matches.length - 1] : matches[0];
     return matches[0];
@@ -257,10 +272,11 @@
   function cloneDate(d) { return new Date(d.getTime()); }
   function copyArrayObjects(arr) { return arr.map(function (x) { var y = {}; Object.keys(x).forEach(function (k) { y[k] = x[k]; }); return y; }); }
 
-  function validateRrule(value, path) {
+  function validateRrule(value, path, event) {
     string(value, path, 2048);
     if (!value || /[\r\n]/.test(value)) error('INVALID_RRULE', path + ' must be a non-empty single-line RFC 5545 rule.');
     var seen = Object.create(null), parts = value.split(';');
+    var ranges = { BYSECOND: [0, 60], BYMINUTE: [0, 59], BYHOUR: [0, 23], BYMONTHDAY: [-31, 31], BYYEARDAY: [-366, 366], BYWEEKNO: [-53, 53], BYMONTH: [1, 12], BYSETPOS: [-366, 366] };
     if (parts.length > 32) error('LIMIT_EXCEEDED', path + ' has too many rule parts.');
     parts.forEach(function (part) {
       var eq = part.indexOf('=');
@@ -275,12 +291,37 @@
         if (!until) error('INVALID_RRULE', path + '.UNTIL must be a basic iCalendar date or date-time.');
         exactDate(until[1] + '-' + until[2] + '-' + until[3], path + '.UNTIL');
         if (until[4] && (+until[4] > 23 || +until[5] > 59 || +until[6] > 59)) error('INVALID_RRULE', path + '.UNTIL has an invalid time.');
+        if (event && (event.allDay ? !!until[4] : !until[4] || until[7] !== 'Z')) error('INVALID_RRULE', path + '.UNTIL must match DTSTART value type and use UTC for timed events.');
+        if (until[4] && !until[7] && event && !event.allDay) error('INVALID_RRULE', path + '.UNTIL must be UTC for a timed DTSTART.');
       }
       if (key === 'WKST' && !WEEKDAYS[val.toUpperCase()]) error('INVALID_RRULE', path + '.WKST is invalid.');
-      if (key === 'BYDAY' && val.split(',').some(function (day) { return !/^[+-]?\d{1,2}(MO|TU|WE|TH|FR|SA|SU)$/i.test(day) && !WEEKDAYS[day.toUpperCase()]; })) error('INVALID_RRULE', path + '.BYDAY contains an invalid weekday.');
-      if (/^BY(?:SECOND|MINUTE|HOUR|MONTHDAY|YEARDAY|WEEKNO|MONTH|SETPOS)$/.test(key) && val.split(',').some(function (n) { return !/^[+-]?\d{1,3}$/.test(n); })) error('INVALID_RRULE', path + '.' + key + ' must be a comma-separated numeric list.');
+      if (key === 'BYDAY') {
+        val.split(',').forEach(function (day) {
+          var match = /^([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)$/i.exec(day);
+          if (!match) error('INVALID_RRULE', path + '.BYDAY contains an invalid weekday.');
+          if (match[1] && (Number(match[1]) === 0 || Math.abs(Number(match[1])) > 53)) error('INVALID_RRULE', path + '.BYDAY ordinal must be from -53 to -1 or 1 to 53.');
+        });
+      }
+      if (ranges[key]) {
+        val.split(',').forEach(function (entry) {
+          if (!/^[+-]?\d{1,3}$/.test(entry)) error('INVALID_RRULE', path + '.' + key + ' must be a comma-separated numeric list.');
+          var number = Number(entry), range = ranges[key];
+          var zeroAllowed = key === 'BYSECOND' || key === 'BYMINUTE' || key === 'BYHOUR';
+          if ((!zeroAllowed && number === 0) || number < range[0] || number > range[1]) error('INVALID_RRULE', path + '.' + key + ' contains an out-of-range value.');
+        });
+      }
     });
+    var frequency = String(seen.FREQ || '').toUpperCase();
     if (!seen.FREQ || (seen.COUNT && seen.UNTIL)) error('INVALID_RRULE', path + ' requires FREQ and cannot combine COUNT with UNTIL.');
+    if (seen.BYSETPOS && !Object.keys(seen).some(function (key) { return /^BY/.test(key) && key !== 'BYSETPOS'; })) error('INVALID_RRULE', path + '.BYSETPOS requires another BY rule.');
+    if (seen.BYWEEKNO && frequency !== 'YEARLY') error('INVALID_RRULE', path + '.BYWEEKNO is only valid with YEARLY frequency.');
+    if (seen.BYYEARDAY && /^(DAILY|WEEKLY|MONTHLY)$/.test(frequency)) error('INVALID_RRULE', path + '.BYYEARDAY is not valid with this frequency.');
+    if (seen.BYMONTHDAY && frequency === 'WEEKLY') error('INVALID_RRULE', path + '.BYMONTHDAY is not valid with WEEKLY frequency.');
+    if (seen.BYDAY) {
+      var hasOrdinal = seen.BYDAY.split(',').some(function (day) { return /^[+-]?\d/.test(day); });
+      if (hasOrdinal && frequency !== 'MONTHLY' && frequency !== 'YEARLY') error('INVALID_RRULE', path + ' ordinal BYDAY is only valid with MONTHLY or YEARLY frequency.');
+      if (hasOrdinal && frequency === 'YEARLY' && seen.BYWEEKNO) error('INVALID_RRULE', path + ' ordinal BYDAY cannot be combined with BYWEEKNO.');
+    }
     return value;
   }
   function validateEmail(value, path) {
@@ -368,6 +409,24 @@
       if (out.end && out.durationMinutes !== undefined) error('INVALID_INPUT', path + ' cannot contain both end and durationMinutes.');
       if (out.end && out.end.getTime() <= out.start.getTime()) error('INVALID_DATE_TIME', path + '.end must be after start.');
     }
+    if (out.allDay) {
+      var effectiveDateEnd = out.end || (function () {
+        var next = new Date(partsDate(out.start).getTime() + 86400000);
+        return { year: next.getUTCFullYear(), month: next.getUTCMonth() + 1, day: next.getUTCDate() };
+      })();
+      supportedDateYear(effectiveDateEnd.year, path + '.effective end');
+    } else {
+      function checkInstantYear(date, label) {
+        if (!(date instanceof Date) || !Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) error('INVALID_DATE_TIME', path + '.' + label + ' is outside supported years 0001–9999.');
+        if (out.timezone) {
+          var zonedYear = zoneParts(date, out.timezone).year;
+          if (zonedYear < 1 || zonedYear > 9999) error('INVALID_DATE_TIME', path + '.' + label + ' falls outside supported years 0001–9999 in ' + out.timezone + '.');
+        }
+      }
+      checkInstantYear(out.start, 'start');
+      var effectiveTimedEnd = out.end || (out.durationMinutes !== undefined ? new Date(out.start.getTime() + out.durationMinutes * 60000) : null);
+      if (effectiveTimedEnd) checkInstantYear(effectiveTimedEnd, 'effective end');
+    }
     if (input.description !== undefined) out.description = string(input.description, path + '.description', 8192, { allowTextControls: true });
     if (input.location !== undefined) out.location = string(input.location, path + '.location', 1000, { allowTextControls: true });
     if (input.url !== undefined) {
@@ -385,7 +444,7 @@
       boundedArray(input.categories, path + '.categories', 50);
       out.categories = input.categories.map(function (x, i) { return string(x, path + '.categories[' + i + ']', 100, { allowTextControls: true }); });
     }
-    if (input.rrule !== undefined) out.rrule = validateRrule(input.rrule, path + '.rrule');
+    if (input.rrule !== undefined) out.rrule = validateRrule(input.rrule, path + '.rrule', out);
     if (input.alarms !== undefined) out.alarms = validateAlarms(input.alarms, path + '.alarms');
     if (input.attendees !== undefined) out.attendees = validateAttendees(input.attendees, path + '.attendees');
     if (input.organizer !== undefined) {
@@ -446,6 +505,8 @@
     }
   }
   function serializeSummary(ev, id) {
+    try { normalizeEvent(eventToSpec(ev), 'calendar event', false); }
+    catch (e) { error('CALENDAR_INVALID', 'A calendar event cannot be safely summarized by the action contract.', { reason: safeWarning(String(e && e.message || e)) }); }
     var summary = {
       appId: id,
       uid: safeWarning(String(ev && ev.uid || '')),
@@ -470,7 +531,7 @@
   }
   function safeWarning(v) {
     if (typeof v !== 'string') return 'An import note could not be displayed safely.';
-    return v.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
+    return Array.from(v.replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, 300).join('');
   }
   function slug(s) {
     var base = String(s || '').toLowerCase().replace(/\.ics$/i, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 72);
@@ -568,6 +629,9 @@
         error('EXTERNAL_MUTATION_UNNOTIFIED', 'The host changed calendar data without calling notifyExternalMutation().');
       }
     }
+    function ensureRevisionAvailable() {
+      if (revision >= Number.MAX_SAFE_INTEGER) error('REVISION_EXHAUSTED', 'The calendar revision counter is exhausted; reload or export the calendar before further changes.');
+    }
     function checkRevision(input, required) {
       assertCalendarSynchronized();
       if (!hasOwn(input, 'revision')) {
@@ -640,7 +704,7 @@
       });
     }
     function settingsSnapshot(settings) { return { name: settings.name, desc: settings.desc, includeVtimezone: settings.includeVtimezone, filename: settings.filename }; }
-    function commit(kind, nextEvents, nextSettings, changedIds, approval) {
+    function commit(kind, nextEvents, nextSettings, changedIds, approval, replayEntry) {
       var oldEvents = calendar.events.slice();
       var oldOptions = calendar.options || {};
       var oldOptionRef = oldOptions;
@@ -648,8 +712,10 @@
       ['name', 'desc', 'includeVtimezone'].forEach(function (k) { oldKnown[k] = hasOwn(oldOptions, k) ? { had: true, value: oldOptions[k] } : { had: false }; });
       var oldInclude = calendar.includeVtimezone;
       var oldFilename = filename;
+      ensureRevisionAvailable();
       var oldRevision = revision;
       var oldFingerprint = lastFingerprint;
+      var oldIdempotency = idempotency;
       calendar.events = nextEvents.slice();
       if (!calendar.options || typeof calendar.options !== 'object') calendar.options = {};
       if (nextSettings) {
@@ -665,6 +731,12 @@
       var commitRevision = revision;
       var warns = [];
       try {
+        if (replayEntry) {
+          idempotency = idempotency.slice();
+          idempotency.push(replayEntry);
+          while (idempotency.length > MAX_IDEMPOTENCY_ENTRIES || utf8Length(JSON.stringify({ version: 1, revision: revision, fingerprint: controlFingerprint(), entries: idempotency })) > MAX_CONTROL_STATE_BYTES) idempotency.shift();
+          if (idempotency.indexOf(replayEntry) < 0) error('IDEMPOTENCY_LIMIT', 'Retry-protection state could not be retained within its bounded size.');
+        }
         if (commitHook) {
           var result = commitHook({
             kind: kind,
@@ -693,6 +765,7 @@
         calendar.includeVtimezone = oldInclude;
         filename = oldFilename;
         revision = oldRevision;
+        idempotency = oldIdempotency;
         lastFingerprint = oldFingerprint;
         exportCache = null;
         if (e instanceof ActionError) throw e;
@@ -716,18 +789,125 @@
       for (var i = 0; i < calendar.events.length; i++) if (ids.get(calendar.events[i]) === id) return { event: calendar.events[i], index: i };
       return null;
     }
+    function sanitizeSummary(value) {
+      if (!plainObject(value)) error('INVALID_CONTROL_STATE', 'A saved idempotency summary is invalid.');
+      var appId = value.appId;
+      validateAppId(appId);
+      var uid = string(value.uid, 'controlState.response.uid', 400);
+      var title = string(value.title, 'controlState.response.title', 300, { allowTextControls: true });
+      if (typeof value.allDay !== 'boolean' || typeof value.start !== 'string') error('INVALID_CONTROL_STATE', 'A saved idempotency summary is invalid.');
+      var summary = { appId: appId, uid: uid, title: title, allDay: value.allDay };
+      if (value.allDay) {
+        var startParts = exactDate(value.start, 'controlState.response.start');
+        summary.start = dateString(startParts);
+        if (value.end === null) summary.end = null;
+        else if (value.end !== undefined) {
+          var endParts = exactDate(value.end, 'controlState.response.end');
+          if (partsDate(endParts).getTime() <= partsDate(startParts).getTime()) error('INVALID_CONTROL_STATE', 'A saved idempotency summary has a non-positive date range.');
+          summary.end = dateString(endParts);
+        }
+      } else {
+        var start = offsetInstant(value.start, 'controlState.response.start');
+        if (start.toISOString() !== value.start) error('INVALID_CONTROL_STATE', 'A saved idempotency summary has a non-canonical instant.');
+        summary.start = value.start;
+        if (value.end === null) summary.end = null;
+        else if (value.end !== undefined) {
+          var end = offsetInstant(value.end, 'controlState.response.end');
+          if (end.toISOString() !== value.end || end.getTime() <= start.getTime()) error('INVALID_CONTROL_STATE', 'A saved idempotency summary has an invalid time range.');
+          summary.end = value.end;
+        }
+      }
+      if (value.timezone !== undefined) summary.timezone = validZone(value.timezone, 'controlState.response.timezone');
+      return summary;
+    }
+    function sanitizeReplay(op, payloadText, response, key, storedRevision) {
+      var payload;
+      try { payload = JSON.parse(payloadText); } catch (e) { error('INVALID_CONTROL_STATE', 'A saved idempotency request is not valid JSON.'); }
+      validateJson(payload, 'controlState.payload');
+      validateIdempotencyKey(key);
+      if (!plainObject(payload) || payload.idempotencyKey !== key || !Number.isSafeInteger(payload.revision) || payload.revision < 0 || payload.revision >= storedRevision) {
+        error('INVALID_CONTROL_STATE', 'A saved idempotency request does not match its control-state envelope.');
+      }
+      if (!plainObject(response) || response.ok !== true || response.revision !== payload.revision + 1 || response.revision > storedRevision || !Array.isArray(response.warnings)) {
+        error('INVALID_CONTROL_STATE', 'A saved idempotency response is invalid.');
+      }
+      var warnings = boundedArray(response.warnings, 'controlState.response.warnings', 120).map(function (w) { return safeWarning(string(w, 'controlState.response.warning', 300, { allowControls: true })); });
+      if (op === 'create_events') {
+        record(payload, 'controlState.payload', ['revision', 'idempotencyKey', 'events'], ['revision', 'idempotencyKey', 'events']);
+        var specs = boundedArray(payload.events, 'controlState.payload.events', MAX_EVENTS, 1);
+        var normalized = specs.map(function (spec) { return normalizeEvent(spec, 'controlState.payload.event', true); });
+        if (!Array.isArray(response.created) || response.created.length !== specs.length) error('INVALID_CONTROL_STATE', 'A saved create response has the wrong event count.');
+        var created = response.created.map(function (item, index) {
+          var old = sanitizeSummary(item);
+          var candidate = new ICS.VEvent(optionsFromNormalized(normalized[index]));
+          if (old.title !== candidate.options.title || old.allDay !== candidate.allDay || old.start !== eventDateToJson(candidate.start, candidate.allDay) ||
+              old.end !== (candidate.end ? eventDateToJson(candidate.end, candidate.allDay) : null) ||
+              (normalized[index].uid !== undefined && old.uid !== safeWarning(candidate.uid))) error('INVALID_CONTROL_STATE', 'A saved create response does not match its request.');
+          candidate.uid = old.uid;
+          return serializeSummary(candidate, old.appId);
+        });
+        return { ok: true, revision: response.revision, created: created, warnings: warnings };
+      }
+      var mode = op === 'import_ics:append' ? 'append' : 'replace';
+      record(payload, 'controlState.payload', ['revision', 'mode', 'text', 'idempotencyKey'], ['revision', 'mode', 'text', 'idempotencyKey']);
+      if (payload.mode !== mode || typeof payload.text !== 'string' || utf8Length(payload.text) > MAX_ICS_BYTES) error('INVALID_CONTROL_STATE', 'A saved import request is invalid.');
+      validateIdempotencyKey(key);
+      if (response.mode !== mode || !Number.isInteger(response.imported) || response.imported < 1 || response.imported > MAX_EVENTS ||
+          !Number.isInteger(response.replaced) || response.replaced < 0 || response.replaced > MAX_EVENTS || !Array.isArray(response.events) || response.events.length !== response.imported) {
+        error('INVALID_CONTROL_STATE', 'A saved import response is invalid.');
+      }
+      var parsed;
+      try { parsed = ICS.parse(payload.text); } catch (e) { error('INVALID_CONTROL_STATE', 'A saved import request no longer parses.'); }
+      var parsedEvents = parsed && Array.isArray(parsed.events) ? parsed.events : [];
+      if (parsedEvents.length !== response.imported || (parsed.counts && parsed.counts.vevent !== parsedEvents.length) ||
+          (parsed.warnings || []).some(function (warning) { return typeof warning === 'string' && /^(?:Input truncated after \d+ lines\.|Skipped an unreadable line\.|Skipped an event with no readable DTSTART\.|Could not read |Ignored content nested too deeply)/.test(warning); })) {
+        error('INVALID_CONTROL_STATE', 'A saved import response does not match a complete parse of its request.');
+      }
+      var events = response.events.map(function (item, index) {
+        var summary = sanitizeSummary(item), source = parsedEvents[index];
+        var expectedTitle = typeof source.title === 'string' && source.title.trim() ? source.title : 'Untitled event';
+        var expectedStart = source.allDay ? dateString(source.start) : source.start.toISOString();
+        var expectedEnd = source.end ? (source.allDay ? dateString(source.end) : source.end.toISOString()) : null;
+        if (source.floating || summary.title !== safeWarning(expectedTitle) || summary.allDay !== !!source.allDay ||
+            summary.start !== expectedStart || summary.end !== expectedEnd ||
+            (source.uid && summary.uid !== safeWarning(ICS.escapeText(source.uid))) ||
+            (source.timezone && source.timezone !== 'UTC' ? summary.timezone !== source.timezone : summary.timezone !== undefined)) {
+          error('INVALID_CONTROL_STATE', 'A saved import event does not match its ICS request.');
+        }
+        return summary;
+      });
+      return { ok: true, revision: response.revision, mode: mode, imported: response.imported, replaced: response.replaced, events: events, warnings: warnings };
+    }
     function idempotentLookup(op, key, payload) {
       var serialized = JSON.stringify(payload);
       var old = idempotency.find(function (x) { return x.op === op && x.key === key; });
       if (!old) return null;
       if (old.payload !== serialized) error('IDEMPOTENCY_CONFLICT', 'This idempotencyKey was already used with different input.');
-      var replay = JSON.parse(JSON.stringify(old.response));
+      var replay = sanitizeReplay(old.op, old.payload, old.response, old.key, revision);
       replay.replayed = true;
       return replay;
     }
-    function idempotentStore(op, key, payload, response) {
-      idempotency.push({ op: op, key: key, payload: JSON.stringify(payload), response: JSON.parse(JSON.stringify(response)) });
-      if (idempotency.length > MAX_IDEMPOTENCY_ENTRIES) idempotency.shift();
+    function prepareIdempotency(op, key, payload, response) {
+      var entry = { op: op, key: key, payload: JSON.stringify(payload), response: JSON.parse(JSON.stringify(response)) };
+      if (utf8Length(JSON.stringify(entry)) > MAX_CONTROL_STATE_BYTES) error('IDEMPOTENCY_LIMIT', 'This request is too large to retain safely for retry protection.');
+      return entry;
+    }
+    function controlStateSnapshot() {
+      var state = { version: 1, revision: revision, fingerprint: controlFingerprint(), entries: idempotency.map(function (entry) {
+        return { op: entry.op, key: entry.key, payload: entry.payload, response: JSON.parse(JSON.stringify(entry.response)) };
+      }) };
+      if (utf8Length(JSON.stringify(state)) > MAX_CONTROL_STATE_BYTES) error('CONTROL_STATE_LIMIT', 'Saved retry-protection state exceeds its bounded size.');
+      return state;
+    }
+    function controlFingerprint() {
+      var source = JSON.stringify({ calendar: calendarFingerprint(), settings: settingsSnapshot(currentSettings()) });
+      var a = 2166136261, b = 2246822519;
+      for (var i = 0; i < source.length; i++) {
+        var c = source.charCodeAt(i);
+        a = Math.imul(a ^ c, 16777619);
+        b = Math.imul(b ^ (c + i), 3266489917);
+      }
+      return 'cal-' + (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
     }
     function validateIdempotencyKey(key) {
       string(key, 'idempotencyKey', 128);
@@ -782,9 +962,11 @@
       checkSignal(context);
       var idsNew = candidates.map(function (ev) { var id = makeId(); ids.set(ev, id); return id; });
       var next = calendar.events.concat(candidates);
-      var warnings = commit('create_events', next, null, idsNew);
-      var response = { ok: true, revision: revision, created: candidates.map(function (ev, i) { return serializeSummary(ev, idsNew[i]); }), warnings: warnings };
-      idempotentStore('create_events', args.idempotencyKey, args, response);
+      var response = { ok: true, revision: revision + 1, created: candidates.map(function (ev, i) { return serializeSummary(ev, idsNew[i]); }), warnings: [] };
+      var replayEntry = prepareIdempotency('create_events', args.idempotencyKey, args, response);
+      var warnings = commit('create_events', next, null, idsNew, null, replayEntry);
+      response.revision = revision;
+      response.warnings = warnings;
       return response;
     };
     handlers.update_event = async function (args, context) {
@@ -914,10 +1096,12 @@
       }
       checkSignal(context); checkRevision(args, true);
       var addedIds = candidates.map(function (ev) { var id = makeId(); ids.set(ev, id); return id; });
-      var hostWarnings = commit('import_ics:' + args.mode, next, null, addedIds, approval);
-      var response = { ok: true, revision: revision, mode: args.mode, imported: candidates.length, replaced: replacedCount, events: candidates.map(function (ev, i) { return serializeSummary(ev, addedIds[i]); }), warnings: warnings.concat(hostWarnings) };
-      if (args.mode === 'append') idempotentStore('import_ics:append', args.idempotencyKey, args, response);
-      else idempotentStore('import_ics:replace', args.idempotencyKey, args, response);
+      var operation = 'import_ics:' + args.mode;
+      var response = { ok: true, revision: revision + 1, mode: args.mode, imported: candidates.length, replaced: replacedCount, events: candidates.map(function (ev, i) { return serializeSummary(ev, addedIds[i]); }), warnings: warnings };
+      var replayEntry = prepareIdempotency(operation, args.idempotencyKey, args, response);
+      var hostWarnings = commit(operation, next, null, addedIds, approval, replayEntry);
+      response.revision = revision;
+      response.warnings = warnings.concat(hostWarnings);
       return response;
     };
     handlers.export_ics = function (args) {
@@ -935,10 +1119,13 @@
       var bytes = utf8Length(text);
       if (bytes > MAX_ICS_BYTES) error('TEXT_LIMIT', 'Generated ICS exceeds the 2 MiB output limit.', { bytes: bytes, maxBytes: MAX_ICS_BYTES });
       if (offset > text.length) error('INVALID_INPUT', 'offset is beyond the end of the export.');
+      if (offset > 0 && offset < text.length && text.charCodeAt(offset - 1) >= 0xd800 && text.charCodeAt(offset - 1) <= 0xdbff && text.charCodeAt(offset) >= 0xdc00 && text.charCodeAt(offset) <= 0xdfff) {
+        error('INVALID_INPUT', 'offset must not point at the second half of a Unicode surrogate pair.');
+      }
       var end = Math.min(text.length, offset + limit);
       if (end < text.length && end > offset) {
         var last = text.charCodeAt(end - 1), nextCode = text.charCodeAt(end);
-        if (last >= 0xd800 && last <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) end--;
+        if (last >= 0xd800 && last <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) end++;
       }
       var settings = currentSettings();
       return { revision: revision, filename: slug(settings.filename || settings.name || (calendar.events[0] && calendar.events[0].options.title)), offset: offset, nextOffset: end < text.length ? end : null, totalCharacters: text.length, totalBytes: bytes, complete: end === text.length, ics: text.slice(offset, end) };
@@ -972,6 +1159,7 @@
         if (!hasOwn(handlers, name)) error('UNKNOWN_ACTION', 'Unknown calendar action: ' + String(name).slice(0, 80) + '.');
         if (args === undefined) args = {};
         validateJson(args, 'args');
+        args = JSON.parse(JSON.stringify(args));
         var result = await handlers[name](args, context || {});
         if (result && result.ok === true) return result;
         result.ok = true;
@@ -1016,10 +1204,34 @@
           seen[id] = true;
         });
         calendar.events.forEach(function (ev, i) { ids.set(ev, identityList[i]); });
-        /* Startup restoration imports the persisted sidecar before exposing
-         * actions; include those IDs in the initial external-mutation baseline. */
         exportCache = null;
         lastFingerprint = calendarFingerprint();
+      },
+      exportControlState: function () { return controlStateSnapshot(); },
+      importControlState: function (state, revisionOverride) {
+        if (!plainObject(state) || Object.keys(state).sort().join(',') !== 'entries,fingerprint,revision,version' || state.version !== 1 ||
+            !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.fingerprint !== 'string' || !/^cal-[0-9a-f]{16}$/.test(state.fingerprint) ||
+            !Array.isArray(state.entries) || state.entries.length > MAX_IDEMPOTENCY_ENTRIES) throw new TypeError('Invalid saved action control state.');
+        if (state.fingerprint !== controlFingerprint()) throw new TypeError('Saved action control state does not match the restored calendar.');
+        if (utf8Length(JSON.stringify(state)) > MAX_CONTROL_STATE_BYTES) throw new TypeError('Saved action control state exceeds its size limit.');
+        var imported = [], seen = Object.create(null);
+        state.entries.forEach(function (entry) {
+          if (!plainObject(entry) || Object.keys(entry).sort().join(',') !== 'key,op,payload,response' ||
+              (entry.op !== 'create_events' && entry.op !== 'import_ics:append' && entry.op !== 'import_ics:replace') ||
+              typeof entry.payload !== 'string' || !plainObject(entry.response)) throw new TypeError('Invalid saved action idempotency entry.');
+          var pair = entry.op + '\u0000' + entry.key;
+          if (seen[pair]) throw new TypeError('Duplicate saved action idempotency entry.');
+          seen[pair] = true;
+          var cleanResponse = sanitizeReplay(entry.op, entry.payload, entry.response, entry.key, state.revision);
+          imported.push({ op: entry.op, key: entry.key, payload: entry.payload, response: cleanResponse });
+        });
+        var nextRevision = revisionOverride === undefined ? state.revision : revisionOverride;
+        if (!Number.isSafeInteger(nextRevision) || nextRevision < state.revision) throw new TypeError('Restored action revision must be safe and monotonic.');
+        revision = nextRevision;
+        idempotency = imported;
+        lastFingerprint = calendarFingerprint();
+        exportCache = null;
+        return revision;
       },
       subscribeMutations: function (listener) {
         if (typeof listener !== 'function') throw new TypeError('subscribeMutations() requires a function.');
@@ -1055,6 +1267,7 @@
           var fingerprint = calendarFingerprint();
           var changed = fingerprint !== beforeFingerprint || options.force === true;
           if (changed) {
+            ensureRevisionAvailable();
             revision++;
             exportCache = null;
             lastFingerprint = fingerprint;
@@ -1076,6 +1289,7 @@
         }
       },
       notifyExternalMutation: function () {
+        ensureRevisionAvailable();
         checkCalendarSize();
         ensureIds(calendar.events);
         revision++;
@@ -1095,5 +1309,5 @@
     return warnings.slice(0, MAX_IMPORT_WARNINGS).concat(['Additional parser/import warnings omitted: ' + (warnings.length - MAX_IMPORT_WARNINGS) + '.']);
   }
 
-  return { create: create, MAX_EVENTS: MAX_EVENTS, MAX_ICS_BYTES: MAX_ICS_BYTES, MAX_EXPORT_CHUNK: MAX_EXPORT_CHUNK, MAX_PAGE_SIZE: MAX_PAGE_SIZE };
+  return { create: create, utf8Length: utf8Length, MAX_EVENTS: MAX_EVENTS, MAX_ICS_BYTES: MAX_ICS_BYTES, MAX_EXPORT_CHUNK: MAX_EXPORT_CHUNK, MAX_PAGE_SIZE: MAX_PAGE_SIZE };
 });

@@ -522,3 +522,150 @@ test('event option bounds and unpaired Unicode are rejected at runtime', async f
   errorCode(await h.service.create_events(addArgs(0, [Object.assign(event('bad until'), { rrule: 'FREQ=DAILY;UNTIL=20260230' })], 'bound-key-0003')), 'INVALID_DATE');
   assert.eq(h.calendar.events.length, 0);
 });
+
+test('arguments are snapshotted before deferred removal and replacement approvals', async function () {
+  var finishRemove, removeHarness;
+  removeHarness = harness({ authorizeDestructive: function () { return new Promise(function (resolve) { finishRemove = resolve; }); } });
+  var original = await removeHarness.service.create_events(addArgs(0, [event('Keep target')], 'snapshot-remove-seed'));
+  var removeArgs = { revision: 1, appIds: [original.created[0].appId] };
+  var removing = removeHarness.service.remove_events(removeArgs);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.eq(typeof finishRemove, 'function');
+  await removeHarness.service.create_events(addArgs(1, [event('Concurrent')], 'snapshot-remove-concurrent'));
+  removeArgs.revision = 2;
+  finishRemove(true);
+  errorCode(await removing, 'STALE_REVISION');
+  assert.eq(removeHarness.calendar.events.length, 2);
+
+  var finishReplace, replaceHarness;
+  replaceHarness = harness({ authorizeDestructive: function () { return new Promise(function (resolve) { finishReplace = resolve; }); } });
+  await replaceHarness.service.create_events(addArgs(0, [event('Existing')], 'snapshot-replace-seed'));
+  var replaceText = makeIcs([{ title: 'Replacement', start: new Date('2026-05-13T10:00:00Z') }]);
+  var replaceArgs = { revision: 1, mode: 'replace', text: replaceText, idempotencyKey: 'snapshot-replace-001' };
+  var replacing = replaceHarness.service.import_ics(replaceArgs);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.eq(typeof finishReplace, 'function');
+  await replaceHarness.service.create_events(addArgs(1, [event('Concurrent')], 'snapshot-replace-concurrent'));
+  replaceArgs.revision = 2;
+  finishReplace(true);
+  errorCode(await replacing, 'STALE_REVISION');
+  assert.eq(replaceHarness.calendar.events.length, 2);
+});
+
+test('export chunks make progress without splitting surrogate pairs, including limit one', async function () {
+  var h = harness();
+  await h.service.create_events(addArgs(0, [event('Emoji 🚀 export')], 'chunk-surrogate-001'));
+  var revision = h.service.getRevision();
+  var full = await h.service.export_ics({ revision: revision });
+  var high = full.ics.indexOf('🚀');
+  assert.ok(high >= 0);
+  var pairChunk = await h.service.export_ics({ revision: revision, offset: high, limit: 1 });
+  assert.eq(pairChunk.ics, '🚀');
+  assert.eq(pairChunk.nextOffset, high + 2);
+  assert.eq(pairChunk.complete, false);
+  errorCode(await h.service.export_ics({ revision: revision, offset: high + 1, limit: 1 }), 'INVALID_INPUT');
+});
+
+test('four-digit years round-trip safely and effective ends cannot cross supported boundaries', async function () {
+  var low = harness();
+  var lowDay = await low.service.create_events(addArgs(0, [{ title: 'Year one all day', allDay: true, start: '0001-01-02' }], 'year-low-day-001'));
+  assert.eq(lowDay.created[0].start, '0001-01-02');
+  assert.eq(lowDay.created[0].end, '0001-01-03');
+  var lowTimed = await low.service.create_events(addArgs(1, [event('Year one timed', '0001-01-02T10:00:00Z')], 'year-low-time-01'));
+  assert.eq(lowTimed.created[0].start, '0001-01-02T10:00:00.000Z');
+  var lowIcs = low.calendar.toString();
+  assert.includes(lowIcs, 'DTSTART;VALUE=DATE:00010102');
+  assert.includes(lowIcs, 'DTEND;VALUE=DATE:00010103');
+  assert.includes(lowIcs, 'DTSTART:00010102T100000Z');
+  assert.eq(ICS.parse(lowIcs).events[0].start.year, 1);
+
+  var lowEdge = harness();
+  errorCode(await lowEdge.service.create_events(addArgs(0, [Object.assign(event('Before year one'), { timezone: 'Etc/GMT+12', start: '0001-01-01T00:00:00Z' })], 'year-zone-low-edge')), 'INVALID_DATE_TIME');
+
+  var high = harness();
+  var lastValid = await high.service.create_events(addArgs(0, [{ title: 'Last valid day', allDay: true, start: '9999-12-30' }], 'year-high-valid-1'));
+  assert.eq(lastValid.created[0].end, '9999-12-31');
+  assert.includes(high.calendar.toString(), 'DTEND;VALUE=DATE:99991231');
+  errorCode(await high.service.create_events(addArgs(1, [{ title: 'Cross day', allDay: true, start: '9999-12-31' }], 'year-high-day-01')), 'INVALID_DATE');
+  errorCode(await high.service.create_events(addArgs(1, [event('Cross instant', '9999-12-31T23:30:00Z')], 'year-high-time-1')), 'INVALID_DATE_TIME');
+  errorCode(await high.service.create_events(addArgs(1, [Object.assign(event('Zoned edge', '9999-12-31T12:00:00Z'), { timezone: 'Pacific/Auckland' })], 'year-zone-edge-1')), 'INVALID_DATE_TIME');
+  assert.eq(high.calendar.events.length, 1);
+});
+
+test('RRULE numeric ranges, date semantics, and RFC combinations reject atomically', async function () {
+  var h = harness();
+  var invalid = [
+    'FREQ=DAILY;BYMONTH=13', 'FREQ=DAILY;BYSECOND=61', 'FREQ=DAILY;BYMONTHDAY=0',
+    'FREQ=DAILY;BYDAY=0MO', 'FREQ=DAILY;BYDAY=54MO', 'FREQ=DAILY;BYWEEKNO=1',
+    'FREQ=WEEKLY;BYMONTHDAY=2', 'FREQ=MONTHLY;BYSETPOS=1',
+    'FREQ=DAILY;UNTIL=20260230T100000Z', 'FREQ=DAILY;UNTIL=20261231T235959'
+  ];
+  for (var i = 0; i < invalid.length; i++) {
+    var result = await h.service.create_events(addArgs(0, [Object.assign(event('bad rule'), { rrule: invalid[i] })], 'rrule-invalid-' + String(i).padStart(4, '0')));
+    errorCode(result, i === 8 ? 'INVALID_DATE' : 'INVALID_RRULE');
+  }
+  assert.eq(h.calendar.events.length, 0);
+  var validRule = 'FREQ=DAILY;BYHOUR=0;BYMINUTE=0;BYSECOND=0;UNTIL=20261231T235959Z';
+  var valid = await h.service.create_events(addArgs(0, [Object.assign(event('valid UNTIL'), { rrule: validRule })], 'rrule-valid-utc-1'));
+  assert.eq(valid.ok, true);
+  var detailed = await h.service.get_event({ appId: valid.created[0].appId });
+  assert.eq(detailed.event.rrule, validRule);
+  var update = await h.service.update_event({ revision: 1, appId: valid.created[0].appId, patch: { title: 'Still valid' } });
+  assert.eq(update.ok, true);
+  assert.eq((await h.service.get_event({ appId: valid.created[0].appId })).event.rrule, validRule);
+});
+
+test('supplementary Unicode title limits count code points like the JSON schema', async function () {
+  var h = harness();
+  var title = '😀'.repeat(200);
+  var accepted = await h.service.create_events(addArgs(0, [event(title)], 'emoji-title-valid'));
+  assert.eq(accepted.ok, true);
+  assert.eq(Array.from(accepted.created[0].title).length, 200);
+  errorCode(await h.service.create_events(addArgs(1, [event('😀'.repeat(301))], 'emoji-title-too-long')), 'LIMIT_EXCEEDED');
+  assert.eq(h.calendar.events.length, 1);
+});
+
+test('invalid ICS dates and DST gaps reject append imports atomically', async function () {
+  var fixtures = [
+    'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20260230T100000Z\r\nSUMMARY:Impossible\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n',
+    'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=America/New_York:20260308T023000\r\nSUMMARY:Gap\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
+  ];
+  var h = harness();
+  for (var i = 0; i < fixtures.length; i++) {
+    errorCode(await h.service.import_ics({ revision: 0, mode: 'append', text: fixtures[i], idempotencyKey: 'bad-import-date-' + i + '001' }), 'IMPORT_INCOMPLETE');
+  }
+  assert.eq(h.calendar.events.length, 0);
+  assert.eq(h.service.getRevision(), 0);
+});
+
+test('persisted idempotency control state is bounded by count and serialized size', async function () {
+  var h = harness();
+  var revision = 0;
+  for (var i = 0; i < 36; i++) {
+    var result = await h.service.create_events(addArgs(revision, [event('History ' + i)], 'history-key-' + String(i).padStart(4, '0')));
+    assert.eq(result.ok, true);
+    revision = result.revision;
+  }
+  var state = h.service.exportControlState();
+  assert.eq(state.version, 1);
+  assert.eq(state.revision, revision);
+  assert.eq(state.entries.length, 32);
+  assert.ok(Actions.utf8Length(JSON.stringify(state)) <= 3 * 1024 * 1024);
+});
+
+test('failed host persistence rolls back the staged replay record before a retry', async function () {
+  var fail = true;
+  var h = harness({ onCommit: function () { if (fail) throw new Error('save failed'); } });
+  var args = addArgs(0, [event('Retry after rollback')], 'rollback-replay-001');
+  errorCode(await h.service.create_events(args), 'HOST_ERROR');
+  assert.eq(h.calendar.events.length, 0);
+  assert.eq(h.service.getRevision(), 0);
+  assert.eq(h.service.exportControlState().entries.length, 0);
+  fail = false;
+  var retried = await h.service.create_events(args);
+  assert.eq(retried.ok, true);
+  assert.eq(h.calendar.events.length, 1);
+  assert.eq(h.service.exportControlState().entries.length, 1);
+});
