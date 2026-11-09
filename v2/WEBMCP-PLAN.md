@@ -169,3 +169,20 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 - Local evidence screenshots/receipts are in ignored `./tmp/`; no fixture data
   or screenshots are deployed. No merge/push performed. Documentation and
   independent review remain milestone 5.
+
+### Bounded review-fix pass (2026-11-09)
+
+- Resolved all nine round-1 findings; see `v2/WEBMCP-REVIEW.md` for per-finding
+  implementation and regression coverage. The v2 persistence envelope is now
+  version 5, with validated revision/idempotency control state committed in the
+  same localStorage write as calendar mutations; v1–v4 remain readable.
+- Hardened approval argument snapshots, ICS parsing/year boundaries, export
+  surrogate-safe progress, RRULE validation, UTF-8 pasted-import limits, UID
+  restore locking, Unicode code-point string bounds, and timezone-local approval
+  previews. Added a post-discovery disable-race regression.
+- Verification: `node v2/tests/run.js` — **176 passed, 0 failed**; changed
+  JavaScript syntax checks and `git diff --check` passed. The parent-run native
+  Chrome 153 acceptance evidence was not rerun by this fixer. No stable-v1
+  source changed; no push, merge, or native session manipulation occurred.
+- The independent round-2 review and `v2/WEBMCP.md` guide remain for the parent;
+  milestone 5 is therefore still pending.

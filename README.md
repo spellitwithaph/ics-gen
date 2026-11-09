@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs in the browser** — bu
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T20:56:26Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T20:57:45Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
