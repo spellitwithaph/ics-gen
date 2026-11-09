@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-11-09T17:53:24Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T18:22:15Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -32,6 +32,13 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
   confirm dialogs. Escape only dismisses the toast (no undo); Ctrl/Cmd+Z
   triggers the undo only while the toast is visible and focus is not inside an
   editable control.
+- **Shared calendar actions (milestone 1)** — `v2/calendar-actions.js` is a
+  zero-dependency browser/Node service exposing validated read, create, patch,
+  remove, ICS import/export, and calendar-option operations over the shared
+  `IcsGenerator.Calendar`. It uses stable opaque app IDs separate from ICS UIDs,
+  revision checks, explicit timezone/DST inputs, atomic writes, retry
+  idempotency, bounded pagination/export chunks, and a fail-closed host approval
+  callback for removals/replacements. The UI adapter is a later milestone.
 - **Persistence** — events, the calendar name, the download filename, and the
   VTIMEZONE preference are saved in the browser's localStorage, so events are
   restored on reload. Saved data is treated as untrusted: a failed or
