@@ -377,6 +377,131 @@ test('missing and corrupt non-v1 UIDs lock storage and preserve the saved payloa
   }
 });
 
+test('v5 restores full Unicode service settings without truncation or whitespace normalization', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  var settings = {
+    name: ' ' + '🧭'.repeat(198) + ' ',
+    filename: ' ' + '🚀'.repeat(98) + ' ',
+    desc: 'Line one\nLine two\n' + 'é'.repeat(982)
+  };
+  var changed = await tool(host.app, host.connection, 'set_calendar_options', {
+    revision: host.connection.actions.getRevision(), patch: settings
+  });
+  assert.eq(changed.ok, true);
+  var saved = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.deep(saved.settings, {
+    name: settings.name, filename: settings.filename, desc: settings.desc, includeVtimezone: false
+  });
+  assert.eq(saved.calendarName, settings.name);
+  assert.eq(saved.fileName, settings.filename);
+  var restored = boot(storage);
+  var calendar = await tool(restored.app, restored.connection, 'get_calendar', {});
+  assert.eq(calendar.ok, true);
+  assert.eq(calendar.runtime.storage.locked, false);
+  assert.eq(calendar.settings.name, settings.name);
+  assert.eq(calendar.settings.filename, settings.filename);
+  assert.eq(calendar.settings.desc, settings.desc);
+  assert.eq(restored.app.document.getElementById('calendar-name').value, settings.name);
+  assert.eq(restored.app.document.getElementById('download-filename').value, settings.filename);
+});
+
+test('out-of-schema v5 settings lock restore without overwriting the saved payload', async function () {
+  var storage = AppHarness.makeStorage();
+  boot(storage);
+  var damaged = JSON.parse(storage.getItem('ics-gen-v2'));
+  damaged.settings.name = '🧭'.repeat(201);
+  damaged.calendarName = damaged.settings.name;
+  var raw = JSON.stringify(damaged);
+  storage.setItem('ics-gen-v2', raw);
+  var restored = boot(storage);
+  var calendar = await tool(restored.app, restored.connection, 'get_calendar', {});
+  assert.eq(calendar.runtime.storage.locked, true);
+  assert.eq(storage.getItem('ics-gen-v2'), raw);
+});
+
+test('name-only service settings survive reload with empty optional metadata canonicalized', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  var changed = await tool(host.app, host.connection, 'set_calendar_options', {
+    revision: host.connection.actions.getRevision(), patch: { name: 'Name only' }
+  });
+  assert.eq(changed.ok, true);
+  var restored = boot(storage);
+  var calendar = await tool(restored.app, restored.connection, 'get_calendar', {});
+  assert.eq(calendar.runtime.storage.locked, false);
+  assert.eq(calendar.settings.name, 'Name only');
+  assert.eq(calendar.settings.desc, '');
+  assert.eq(calendar.settings.filename, '');
+});
+
+test('v5 envelope restores VTIMEZONE after its legacy preference-key write fails', async function () {
+  var storage = AppHarness.makeStorage();
+  var setItem = storage.setItem.bind(storage);
+  storage.setItem = function (key, value) {
+    if (key === 'ics-gen-v2-vtimezone') throw new Error('preference storage blocked');
+    return setItem(key, value);
+  };
+  var host = boot(storage);
+  submitTitle(host.app, 'Persisted despite preference failure');
+  var changed = await tool(host.app, host.connection, 'set_calendar_options', {
+    revision: host.connection.actions.getRevision(), patch: { includeVtimezone: true }
+  });
+  assert.eq(changed.ok, true);
+  assert.ok(changed.warnings.some(function (warning) { return warning.indexOf('VTIMEZONE preference') !== -1; }));
+  var saved = JSON.parse(storage.getItem('ics-gen-v2'));
+  assert.eq(saved.settings.includeVtimezone, true);
+  assert.eq(saved.events.length, 1);
+  var restored = boot(storage);
+  var calendar = await tool(restored.app, restored.connection, 'get_calendar', {});
+  assert.eq(calendar.runtime.storage.locked, false);
+  assert.eq(calendar.settings.includeVtimezone, true);
+  assert.eq((await list(restored.app, restored.connection)).length, 1);
+});
+
+test('one hundred reloads keep persisted revisions bounded, monotonic, and replayable', async function () {
+  var storage = AppHarness.makeStorage();
+  var host = boot(storage);
+  var args = { revision: host.connection.actions.getRevision(), idempotencyKey: 'hundred-reloads-001', events: [serviceEvent('Only once')] };
+  var created = await tool(host.app, host.connection, 'create_events', args);
+  assert.eq(created.ok, true);
+  var previous = created.revision;
+  for (var i = 0; i < 100; i++) {
+    host = boot(storage);
+    var calendar = await tool(host.app, host.connection, 'get_calendar', {});
+    assert.eq(calendar.runtime.storage.locked, false);
+    assert.ok(calendar.revision > previous);
+    assert.ok(calendar.revision - previous <= 65536);
+    var saved = JSON.parse(storage.getItem('ics-gen-v2'));
+    assert.eq(saved.controlState.revision, calendar.revision);
+    previous = calendar.revision;
+  }
+  var replay = await tool(host.app, host.connection, 'create_events', args);
+  assert.eq(replay.replayed, true);
+  assert.eq((await list(host.app, host.connection)).length, 1);
+});
+
+test('malformed or exhausted empty v5 revisions never expose predictable revision zero', async function () {
+  for (var i = 0; i < 2; i++) {
+    var storage = AppHarness.makeStorage();
+    boot(storage); /* Produce a valid empty envelope and matching calendar/settings fingerprint. */
+    var damaged = JSON.parse(storage.getItem('ics-gen-v2'));
+    damaged.controlState.revision = i === 0 ? 'malformed' : Number.MAX_SAFE_INTEGER;
+    var raw = JSON.stringify(damaged);
+    storage.setItem('ics-gen-v2', raw);
+    var host = boot(storage);
+    var info = await tool(host.app, host.connection, 'get_calendar', {});
+    assert.ok(info.revision > 0);
+    assert.eq(info.runtime.storage.locked, true);
+    var stale = await tool(host.app, host.connection, 'create_events', {
+      revision: 0, idempotencyKey: 'empty-envelope-stale-' + i, events: [serviceEvent('Must not write')]
+    });
+    assert.eq(stale.ok, false);
+    assert.eq(stale.error.code, 'STALE_REVISION');
+    assert.eq(storage.getItem('ics-gen-v2'), raw);
+  }
+});
+
 test('an unpersisted action cannot be retried against the old saved revision after reload', async function () {
   var storage = AppHarness.makeStorage();
   var host = boot(storage);

@@ -186,3 +186,23 @@ Expose the current browser calendar through a small imperative WebMCP interface,
   source changed; no push, merge, or native session manipulation occurred.
 - The independent round-2 review and `v2/WEBMCP.md` guide remain for the parent;
   milestone 5 is therefore still pending.
+
+### Follow-up persistence regressions (2026-11-09)
+
+- Persist and validate all v2 service settings (`name` 200, `desc` 1000, and
+  `filename` 100 Unicode code points plus the VTIMEZONE boolean) in the same
+  v5 envelope as events/retry state. Restore exact values, including whitespace
+  and multiline descriptions; keep the separate preference key as a legacy
+  compatibility path. Fingerprinting treats only absent/null and empty optional
+  name/description values as equivalent. Regression coverage includes max-bound
+  Unicode values, name-only settings, and a failed VTIMEZONE-key write with
+  successful event-envelope restore; invalid v5 settings lock without payload
+  overwrite.
+- Replace the excessively large per-reload revision jump with a secure random
+  monotonic step bounded to 65,536 for valid persisted state. Missing/invalid/
+  undurable state gets a fresh 52-bit epoch; exhausted or malformed control
+  state cannot fall back to revision zero. Added 100 consecutive reloads with
+  replay verification and malformed/exhausted empty-envelope stale-revision tests.
+- Verification: `node v2/tests/run.js` — **182 passed, 0 failed**; syntax checks
+  and `git diff --check` passed. Native browser tests were not rerun. No guide,
+  merge, push, worktree, or other agent was used.

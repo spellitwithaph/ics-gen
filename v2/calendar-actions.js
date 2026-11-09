@@ -615,8 +615,8 @@
     function calendarFingerprint() {
       try {
         return JSON.stringify({
-          name: calendar.options && calendar.options.name,
-          desc: calendar.options && calendar.options.desc,
+          name: !calendar.options || calendar.options.name === undefined || calendar.options.name === null || calendar.options.name === '' ? '' : calendar.options.name,
+          desc: !calendar.options || calendar.options.desc === undefined || calendar.options.desc === null || calendar.options.desc === '' ? '' : calendar.options.desc,
           includeVtimezone: calendar.includeVtimezone,
           events: calendar.events.map(function (ev) {
             return { id: ev && ids.get(ev) || null, uid: ev && ev.uid, optionUid: ev && ev.options && ev.options.uid, allDay: ev && ev.allDay, options: eventToSpec(ev) };

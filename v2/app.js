@@ -2164,7 +2164,9 @@
   var calendarNameTimer = null;
   var downloadFilenameTimer = null;
   function commitCalendarName() {
-    var name = $('calendar-name').value.trim();
+    var rawName = $('calendar-name').value;
+    if (rawName === (cal.options.name || '')) return;
+    var name = rawName.trim();
     if (name === (cal.options.name || '')) return;
     runCalendarMutation('human_calendar_name', function () { cal.options.name = name; });
     render();
@@ -2690,7 +2692,7 @@
    * because localStorage throws on some schemes (file:// in some browsers,
    * private mode, disabled storage) and a failure must never break the page. */
   var STORAGE_KEY = 'ics-gen-v2';
-  /* 5 adds monotonic action revision and bounded retry history; v1–v4 remain readable. */
+  /* 5 adds committed service settings and monotonic action/retry state; v1–v4 remain readable. */
   var STORAGE_VERSION = 5;
   var MAX_RESTORED_EVENTS = MAX_EVENTS;
   /* Set when a restore leaves the stored payload unreadable or only partly
@@ -2698,6 +2700,7 @@
    * can never overwrite data this version could not fully read. An explicit
    * event-list mutation expresses intent to move on and clears the lock. */
   var storageLocked = false;
+  var hadStoredPayload = false;
   var storageSupported = null;
   var persistenceWarnings = [];
 
@@ -2723,8 +2726,8 @@
     setPersistenceWarning('events', null);
   }
 
-  /* The VTIMEZONE preference is stored in its own key: the v3 events envelope
-   * (and its version) must not change just to remember a preview option. */
+  /* Legacy versions used a separate VTIMEZONE key. Version 5 also stores the
+   * preference in the atomic events/settings envelope and takes that value on restore. */
   var VTIMEZONE_KEY = 'ics-gen-v2-vtimezone';
 
   function loadVtimezonePref() {
@@ -2790,6 +2793,29 @@
     return out;
   }
 
+  function validSavedSetting(value, maximum, allowTextControls) {
+    if (typeof value !== 'string' || Array.from(value).length > maximum) return false;
+    if (allowTextControls ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value) : /[\u0000-\u001f\u007f]/.test(value)) return false;
+    for (var i = 0; i < value.length; i++) {
+      var code = value.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 >= value.length || value.charCodeAt(i + 1) < 0xdc00 || value.charCodeAt(i + 1) > 0xdfff) return false;
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+    }
+    return true;
+  }
+
+  function validSavedSettings(data) {
+    var settings = data && data.settings;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings) ||
+        Object.keys(settings).sort().join(',') !== 'desc,filename,includeVtimezone,name' ||
+        !validSavedSetting(settings.name, 200, false) || !validSavedSetting(settings.desc, 1000, true) ||
+        !validSavedSetting(settings.filename, 100, false) || typeof settings.includeVtimezone !== 'boolean' ||
+        data.calendarName !== settings.name || data.fileName !== settings.filename) return null;
+    return { name: settings.name, desc: settings.desc, filename: settings.filename, includeVtimezone: settings.includeVtimezone };
+  }
+
   function validSavedUid(uid, maximum) {
     if (typeof uid !== 'string' || !uid.length || Array.from(uid).length > (maximum || 400) || /[\u0000-\u001f\u007f]/.test(uid)) return false;
     for (var i = 0; i < uid.length; i++) {
@@ -2806,11 +2832,14 @@
     if (storageLocked) return null;
     try {
       var appIds = actions.exportIdentities();
+      var settings = getActionSettings();
+      var controlState = actions.exportControlState();
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         version: STORAGE_VERSION,
-        controlState: actions.exportControlState(),
-        calendarName: cal.options.name || '',
-        fileName: committedDownloadFilename,
+        controlState: controlState,
+        settings: settings,
+        calendarName: settings.name,
+        fileName: settings.filename,
         /* appId and effective UID are independent: repeated ICS UIDs remain
          * distinguishable and both identities survive reload. */
         events: cal.events.map(function (ev, index) {
@@ -3040,7 +3069,8 @@
       showSaveWarning();
       return { restored: 0, saved: 0, failed: false, unreadable: false };
     }
-    if (!raw) return { restored: 0, saved: 0, failed: false, unreadable: false };
+    if (raw === null) return { restored: 0, saved: 0, failed: false, unreadable: false };
+    hadStoredPayload = true;
 
     var data;
     try {
@@ -3058,17 +3088,26 @@
     if (!Array.isArray(data.events)) {
       return { restored: 0, saved: 0, failed: true, unreadable: true };
     }
-    if (data.version >= 3) {
+    var savedSettings = data.version === STORAGE_VERSION ? validSavedSettings(data) : null;
+    var invalidSettings = data.version === STORAGE_VERSION && !savedSettings;
+    if (data.version >= 3 && data.version !== STORAGE_VERSION) {
       if (typeof data.calendarName === 'string') $('calendar-name').value = data.calendarName.slice(0, 60);
       if (typeof data.fileName === 'string') $('download-filename').value = data.fileName.slice(0, 60);
     }
-    syncCalendarName();
+    if (savedSettings) {
+      $('calendar-name').value = savedSettings.name;
+      $('download-filename').value = savedSettings.filename;
+      cal.options.name = savedSettings.name;
+      cal.options.desc = savedSettings.desc;
+      cal.includeVtimezone = savedSettings.includeVtimezone;
+      $('vtimezone-toggle').checked = savedSettings.includeVtimezone;
+    } else syncCalendarName();
 
     var saved = data.events.length;
     var count = 0;
     var restoredIdentities = [];
     var seenIdentities = Object.create(null);
-    var dropped = saved > MAX_RESTORED_EVENTS;
+    var dropped = saved > MAX_RESTORED_EVENTS || invalidSettings;
     data.events.slice(0, MAX_RESTORED_EVENTS).forEach(function (record) {
       if (!record || typeof record !== 'object') { dropped = true; return; }
       var options = legacy ? record : record.options;
@@ -3099,7 +3138,7 @@
         restoredIdentities.push(appId);
       } catch (e) { dropped = true; /* an event that no longer validates is skipped */ }
     });
-    var controlState = null, controlFailed = false;
+    var controlState = null, controlFailed = invalidSettings;
     if (data.version === STORAGE_VERSION) {
       if (data.controlState && typeof data.controlState === 'object' && !Array.isArray(data.controlState)) controlState = data.controlState;
       else { dropped = true; controlFailed = true; }
@@ -3107,20 +3146,21 @@
     return { restored: count, saved: saved, failed: dropped, unreadable: false, identities: restoredIdentities, controlState: controlState, controlFailed: controlFailed };
   }
 
-  function nextSessionRevision(base) {
-    base = Number.isSafeInteger(base) && base >= 0 ? base : 0;
-    var available = Number.MAX_SAFE_INTEGER - base;
-    if (available < 1) return null;
-    var range = Math.min(4503599627370496, available); /* 2^52 fresh possibilities while remaining a safe integer */
-    var entropy = 0;
+  function randomRevisionEntropy() {
     try {
       if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
         var values = new Uint32Array(2);
         window.crypto.getRandomValues(values);
-        entropy = (values[0] & 0x001fffff) * 0x100000000 + values[1];
-      } else entropy = Math.floor(Math.random() * range);
-    } catch (e) { entropy = Math.floor(Math.random() * range); }
-    return base + (entropy % range) + 1;
+        return (values[0] & 0x000fffff) * 0x100000000 + values[1]; /* 52 random bits */
+      }
+    } catch (e) { /* Use the runtime PRNG when Web Crypto is unavailable. */ }
+    return Math.floor(Math.random() * 4503599627370496);
+  }
+  function freshSessionRevision() { return randomRevisionEntropy() + 1; }
+  function nextPersistedRevision(base) {
+    if (!Number.isSafeInteger(base) || base < 0 || base >= Number.MAX_SAFE_INTEGER) return null;
+    var steps = Math.min(65536, Number.MAX_SAFE_INTEGER - base);
+    return base + 1 + (randomRevisionEntropy() % steps);
   }
 
   /* ---------- init ---------- */
@@ -3156,7 +3196,7 @@
   }
   if (restoreFailed) storageLocked = true;
   committedDownloadFilename = $('download-filename').value;
-  var initialRevision = (savedTotal > 0 || restoreUnreadable || restoreFailed || storageSupported === false) ? nextSessionRevision(0) : 0;
+  var initialRevision = (hadStoredPayload || restoreUnreadable || restoreFailed || storageSupported === false || restoreResult.controlState) ? freshSessionRevision() : 0;
   actions = IcsCalendarActions.create({
     calendar: cal,
     revision: initialRevision,
@@ -3181,7 +3221,7 @@
   actions.importIdentities(identityIds);
   if (restoreResult.controlState && !restoreFailed) {
     try {
-      actions.importControlState(restoreResult.controlState, nextSessionRevision(restoreResult.controlState.revision));
+      actions.importControlState(restoreResult.controlState, nextPersistedRevision(restoreResult.controlState.revision));
     } catch (e) {
       restoreControlFailed = true;
       restoreFailed = true;
@@ -3198,7 +3238,7 @@
   if (initialSaveWarning && actions.getRevision() === 0 && !restoreFailed) {
     /* Without a durable initial envelope, never expose revision 0: a reload
      * could otherwise accept a stale first-write request as fresh. */
-    actions.importControlState(actions.exportControlState(), nextSessionRevision(0));
+    actions.importControlState(actions.exportControlState(), freshSessionRevision());
   }
   if (restoreUnreadable) {
     setStatus('Saved events could not be restored — they were left untouched in storage.', true);
