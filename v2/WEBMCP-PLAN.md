@@ -8,7 +8,7 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 
 ## Ordered milestones
 
-- [ ] 1. Shared actions and tests: read calendar/list/get; atomic batch creation, patch update, removal, preview/append/replace ICS import, bounded/chunkable ICS export, calendar options; stable opaque event IDs separate from ICS UID; runtime validation; explicit dates/zones/DST; revision checks; idempotency; cancellation; import warnings and limits.
+- [x] 1. Shared actions and tests: read calendar/list/get; atomic batch creation, patch update, removal, preview/append/replace ICS import, bounded/chunkable ICS export, calendar options; stable opaque event IDs separate from ICS UID; runtime validation; explicit dates/zones/DST; revision checks; idempotency; cancellation; import warnings and limits.
 - [ ] 2. Integrate UI with shared mutation/commit boundary, persistence, render/status/undo. Preserve human drafts, UID, complex recurrence/reminders, restored-data lock, and the 200-event cap. Reads never render/save. Persist opaque IDs if feasible without compromising backward-compatible restore. All mutation paths invalidate stale revisions/approvals.
 - [ ] 3. Imperative WebMCP adapter and browser-visible status/privacy/confirmation: nine primary tools (`get_calendar`, `list_events`, `get_event`, `create_events`, `update_event`, `remove_events`, `import_ics`, `export_ics`, `set_calendar_options`), safe annotations, current `document.modelContext` API, initialize after restore, feature detection, safe registration cleanup/cancellation, no cross-origin exposure. Destructive approval must be a real user action tied to exact operation and revision; no agent-set confirmation boolean. No event text in tool descriptions. Download may remain a human output action; generated ICS must be available directly to agents.
 - [ ] 4. Regression and browser acceptance coverage: action/adapter contracts, UI parity, unsupported browser, discovery/actual API invocation where runtime permits, invalid inputs causing no partial mutation, duplicate UIDs/retries/stale state/DST/import limits/persistence failure/cancellation. Independently parse exported ICS. Include repeatable headed Chrome/DevTools MCP testing instructions and natural-language scenarios.
@@ -32,4 +32,44 @@ Expose the current browser calendar through a small imperative WebMCP interface,
 
 ## Results / decisions
 
-Record completed milestones, test commands/results, deliberate deviations, and native-browser limitations below as implementation proceeds.
+### Milestone 1 — completed (2026-11-09)
+
+- Added `v2/calendar-actions.js` as a UMD browser/Node module over the existing
+  `IcsGenerator.Calendar` and parser; no dependencies, app/UI files, or stable-v1
+  files changed. It exposes exactly the nine planned methods and returns
+  structured `{ok, revision, ...}` / `{ok:false, error:{code,message,details?,currentRevision}}`
+  envelopes.
+- Reads do not render, persist, or advance revision. Writes validate complete
+  candidates before a single commit, recheck revision after asynchronous
+  destructive approval, observe AbortSignal cancellation before commit, and
+  roll back on host commit errors. An external-data fingerprint rejects
+  unannounced host edits; `notifyExternalMutation()` advances revision and
+  refreshes the baseline.
+- IDs use opaque `evt_…` values independent of ICS UID. Hosts can persist the
+  aligned `exportIdentities()` array, restore it with `importIdentities(ids)`,
+  and preserve an edited object's ID with `transferIdentity(old,new)` before
+  calling `notifyExternalMutation()` (including undo/restore paths).
+- Host integration: optional pure synchronous `getSettings()` returns
+  `{name,desc,includeVtimezone,filename}`; synchronous `onCommit({kind,
+  revision,settings,eventIds})` can render/persist/status and return
+  `{warnings:[...]}`. `authorizeDestructive(request)` is a private host
+  callback required for remove and replace; action arguments cannot grant
+  approval. The later adapter must connect this to a real user gesture tied to
+  the exact request and revision.
+- Explicit semantics: all-day dates are strict `YYYY-MM-DD`, exclusive end,
+  default one-day end. Timed events require RFC3339 seconds plus Z/offset or
+  `{date,time,timeZone,disambiguation}` wall values; gaps fail and folds require
+  `earlier`/`later`. Timed end/duration are exclusive; if both are omitted the
+  event is punctual. Floating/unresolved imported times fail closed. Import and
+  export cap ICS at 2 MiB; calendar/event cap is 200; event pages cap at 50 and
+  export chunks at 65,536 UTF-16 code units. Parser loss/truncation is rejected;
+  surfaced warning lists explicitly report when their own output is bounded.
+- Tests: `node --check v2/calendar-actions.js`,
+  `node --check v2/tests/calendar-actions.test.js`, and
+  `node v2/tests/run.js` — **139 passed, 0 failed**. The existing runner
+  discovers `calendar-actions.test.js` automatically. Coverage includes
+  atomicity, duplicate UIDs, identity hooks, stale revisions, retries, DST,
+  strict dates, patch preservation, parser warnings/limits, export round-trip,
+  cancellation, and host failures.
+- Native WebMCP was not tested; no adapter/UI exists yet. Milestones 2–5 remain
+  unchecked. The baseline above records the pre-change result.

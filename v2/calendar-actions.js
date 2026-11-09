@@ -8,7 +8,8 @@
  *
  * Host contract:
  * - `calendar` is the existing IcsGenerator.Calendar; all actions operate on it.
- * - Optional `getSettings()` returns {name, desc, includeVtimezone, filename}.
+ * - Optional pure, synchronous `getSettings()` returns
+ *   {name, desc, includeVtimezone, filename}; it should reflect committed host settings.
  * - Optional synchronous `onCommit({kind, revision, settings, eventIds})` lets
  *   the host update UI/persist/status in its existing commit path. It may return
  *   {warnings:[...]} for persistence warnings. It must not mutate the calendar.
