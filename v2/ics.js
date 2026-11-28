@@ -129,10 +129,33 @@
     return out.join(CRLF);
   }
 
+  function utcTimestamp(year, monthIndex, day, hour, minute, second, millisecond) {
+    var date = new Date(0);
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCFullYear(year, monthIndex, day);
+    date.setUTCHours(hour || 0, minute || 0, second || 0, millisecond || 0);
+    return date.getTime();
+  }
+  function formatYear(year) {
+    if (!Number.isInteger(year) || year < 1 || year > 9999) throw new Error('ICS Generator: date years must be from 0001 through 9999.');
+    return ('0000' + year).slice(-4);
+  }
+  function validDateParts(parts) {
+    if (!isDateParts(parts) || !Number.isInteger(parts.year) || !Number.isInteger(parts.month) || !Number.isInteger(parts.day) ||
+        parts.year < 1 || parts.year > 9999 || parts.month < 1 || parts.month > 12 || parts.day < 1) return false;
+    var lengths = [31, (parts.year % 4 === 0 && (parts.year % 100 !== 0 || parts.year % 400 === 0)) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return parts.day <= lengths[parts.month - 1];
+  }
+  function assertSupportedInstant(date, label, timeZone) {
+    if (!(date instanceof Date) || !Number.isFinite(date.getTime())) throw new Error('ICS Generator: event ' + label + ' must be a valid Date.');
+    formatYear(date.getUTCFullYear());
+    if (timeZone) formatYear(zoneParts(date, timeZone).year);
+  }
+
   /* '2026-01-05T10:30:00Z' → '20260105T103000Z' */
   function formatDateTimeUTC(date) {
     return (
-      date.getUTCFullYear() +
+      formatYear(date.getUTCFullYear()) +
       pad2(date.getUTCMonth() + 1) +
       pad2(date.getUTCDate()) +
       'T' +
@@ -146,10 +169,12 @@
   /* Accepts a Date (formatted from its UTC fields) or { year, month, day } (used as-is). */
   function formatDateUTC(value) {
     if (isDateParts(value)) {
-      return value.year + pad2(value.month) + pad2(value.day);
+      if (!validDateParts(value)) throw new Error('ICS Generator: all-day dates must be real dates in years 0001 through 9999.');
+      return formatYear(value.year) + pad2(value.month) + pad2(value.day);
     }
     var d = value instanceof Date ? value : new Date(value);
-    return d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
+    if (!(d instanceof Date) || !Number.isFinite(d.getTime())) throw new Error('ICS Generator: date must be valid.');
+    return formatYear(d.getUTCFullYear()) + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate());
   }
 
   /* Building an Intl.DateTimeFormat is expensive and offset sampling calls
@@ -163,6 +188,7 @@
       formatter = new Intl.DateTimeFormat('en-US', {
         timeZone: timeZone,
         year: 'numeric',
+        era: 'short',
         month: '2-digit',
         day: '2-digit',
         hour: '2-digit',
@@ -181,15 +207,17 @@
     zoneFormatter(timeZone)
       .formatToParts(date)
       .forEach(function (p) {
-        if (p.type !== 'literal') parts[p.type] = Number(p.value);
+        if (p.type === 'era') parts.era = p.value;
+        else if (p.type !== 'literal') parts[p.type] = Number(p.value);
       });
+    if (parts.era && /^B/i.test(parts.era)) parts.year = 1 - parts.year;
     return parts;
   }
 
   /* Wall-clock time in an IANA time zone, e.g. '20260115T120000' for America/New_York. */
   function formatDateTimeInZone(date, timeZone) {
     var p = zoneParts(date, timeZone);
-    return p.year + pad2(p.month) + pad2(p.day) + 'T' + pad2(p.hour) + pad2(p.minute) + pad2(p.second);
+    return formatYear(p.year) + pad2(p.month) + pad2(p.day) + 'T' + pad2(p.hour) + pad2(p.minute) + pad2(p.second);
   }
 
   /*
@@ -198,11 +226,11 @@
    * far side of a DST transition.
    */
   function zonedTimeToDate(year, month, day, hour, minute, timeZone, second) {
-    var target = Date.UTC(year, month - 1, day, hour, minute, second || 0);
+    var target = utcTimestamp(year, month - 1, day, hour, minute, second || 0);
     var ts = target;
     for (var i = 0; i < 3; i++) {
       var p = zoneParts(new Date(ts), timeZone);
-      var asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+      var asUTC = utcTimestamp(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
       var delta = target - asUTC;
       if (delta === 0) break;
       ts += delta;
@@ -244,7 +272,7 @@
   function zoneOffsetMinutesFromParts(ts, timeZone) {
     var seconds = Math.floor(ts / 1000) * 1000;
     var p = zoneParts(new Date(seconds), timeZone);
-    var asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    var asUTC = utcTimestamp(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
     return Math.round((asUTC - seconds) / 60000);
   }
 
@@ -270,13 +298,9 @@
 
   /* 'YYYYMMDDTHHMMSS' back to the epoch millis of that wall time read as UTC. */
   function wallTimeAsUTC(wall) {
-    return Date.UTC(
-      Number(wall.slice(0, 4)),
-      Number(wall.slice(4, 6)) - 1,
-      Number(wall.slice(6, 8)),
-      Number(wall.slice(9, 11)),
-      Number(wall.slice(11, 13)),
-      Number(wall.slice(13, 15))
+    return utcTimestamp(
+      Number(wall.slice(0, 4)), Number(wall.slice(4, 6)) - 1, Number(wall.slice(6, 8)),
+      Number(wall.slice(9, 11)), Number(wall.slice(11, 13)), Number(wall.slice(13, 15))
     );
   }
 
@@ -345,8 +369,8 @@
     var cacheKey = timeZone + '|' + year;
     var cached = zoneTransitionsCache[cacheKey];
     if (cached) return cached;
-    var start = Date.UTC(year, 0, 1);
-    var end = Date.UTC(year + 1, 0, 1);
+    var start = utcTimestamp(year, 0, 1);
+    var end = utcTimestamp(year + 1, 0, 1);
     var step = 15 * MS_PER_DAY;
     var transitions = [];
     var prevT = start;
@@ -421,7 +445,7 @@
 
     if (!transitions.length) {
       /* A fixed-offset zone: one STANDARD component with equal offsets. */
-      var onlyStart = Date.UTC(sampled[0], 0, 1);
+      var onlyStart = utcTimestamp(sampled[0], 0, 1);
       var onlyOffset = zoneOffsetMinutes(onlyStart, tzid);
       lines.push('BEGIN:STANDARD');
       lines.push('DTSTART:19700101T000000');
@@ -438,8 +462,8 @@
      * sampled window, keep the two longest-lived ones, and label the LOWER
      * offset STANDARD and the higher one DAYLIGHT — correct in both hemispheres
      * (Sydney, Dublin) as well as for northern zones. */
-    var windowStart = Date.UTC(sampled[0], 0, 1);
-    var windowEnd = Date.UTC(sampled[sampled.length - 1] + 1, 0, 1);
+    var windowStart = utcTimestamp(sampled[0], 0, 1);
+    var windowEnd = utcTimestamp(sampled[sampled.length - 1] + 1, 0, 1);
     var durations = {};
     var cursor = windowStart;
     var cursorOffset = zoneOffsetMinutes(windowStart, tzid);
@@ -538,7 +562,7 @@
       if (allDay) {
         /* DTEND is exclusive, so a single-day event ends the next day. */
         if (isDateParts(options.start)) {
-          var d = new Date(Date.UTC(options.start.year, options.start.month - 1, options.start.day + 1));
+          var d = new Date(utcTimestamp(options.start.year, options.start.month - 1, options.start.day + 1));
           return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
         }
         return new Date(options.start.getTime() + 86400000);
@@ -549,7 +573,7 @@
       return null; /* punctual event — DTEND omitted */
     }
     if (isDateParts(end)) {
-      return allDay ? end : new Date(Date.UTC(end.year, end.month - 1, end.day));
+      return allDay ? end : new Date(utcTimestamp(end.year, end.month - 1, end.day));
     }
     if (!(end instanceof Date) || isNaN(end.getTime())) {
       throw new Error('ICS Generator: event "end" must be a Date or { year, month, day }.');
@@ -674,6 +698,14 @@
     this.allDay = !!options.allDay;
     this.start = options.start;
     this.end = computeEnd(options, this.allDay);
+    if (this.allDay) {
+      var startParts = isDateParts(this.start) ? this.start : toDatePartsUTC(this.start);
+      var endParts = isDateParts(this.end) ? this.end : (this.end instanceof Date ? toDatePartsUTC(this.end) : null);
+      if (!validDateParts(startParts) || (endParts && !validDateParts(endParts))) throw new Error('ICS Generator: all-day event dates must be real dates in years 0001 through 9999.');
+    } else {
+      assertSupportedInstant(this.start, 'start', options.timezone);
+      if (this.end) assertSupportedInstant(this.end, 'end', options.timezone);
+    }
   }
 
   VEvent.prototype.toLines = function () {

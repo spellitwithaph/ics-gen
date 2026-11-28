@@ -306,40 +306,85 @@
    * { kind:'datetime', date, timezone, floating }. `timezone` is an IANA name,
    * 'UTC', or null (floating / unknown-zone fixed offset).
    */
+  function utcMillis(year, month, day, hour, minute, second) {
+    var date = new Date(0);
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(hour || 0, minute || 0, second || 0, 0);
+    return date.getTime();
+  }
+  function validDateParts(year, month, day) {
+    if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) return false;
+    var lengths = [31, (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return day <= lengths[month - 1];
+  }
+  function validInstant(date) { return Number.isFinite(date.getTime()) && date.getUTCFullYear() >= 1 && date.getUTCFullYear() <= 9999; }
+  function zoneWallMatches(date, zone, parts) {
+    var actual = core.zoneParts(date, zone);
+    return actual.year === parts.year && actual.month === parts.month && actual.day === parts.day &&
+      actual.hour === parts.hour && actual.minute === parts.minute && actual.second === parts.second;
+  }
   function parseDateProp(prop, offsets, warnings, label) {
     if (!prop) return null;
     var value = String(prop.value || '').trim();
-    var asDate = upper(param(prop, 'VALUE')) === 'DATE' || /^\d{8}$/.test(value);
-
+    var declaredType = upper(param(prop, 'VALUE'));
+    if (declaredType && declaredType !== 'DATE' && declaredType !== 'DATE-TIME') { warnings.push('Could not read ' + label + '.'); return null; }
+    var asDate = declaredType === 'DATE' || (!declaredType && /^\d{8}$/.test(value));
+    if (asDate && param(prop, 'TZID')) { warnings.push('Could not read ' + label + ': DATE cannot have TZID.'); return null; }
     if (asDate) {
       var dm = /^(\d{4})(\d{2})(\d{2})$/.exec(value);
-      if (!dm) { warnings.push('Could not read ' + label + '.'); return null; }
+      if (!dm || !validDateParts(+dm[1], +dm[2], +dm[3])) { warnings.push('Could not read ' + label + '.'); return null; }
       return { kind: 'date', parts: { year: +dm[1], month: +dm[2], day: +dm[3] } };
     }
 
     var m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/i.exec(value);
     if (!m) { warnings.push('Could not read ' + label + '.'); return null; }
     var y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], s = m[6] ? +m[6] : 0;
-
+    if (declaredType === 'DATE' || (m[7] && param(prop, 'TZID'))) { warnings.push('Could not read ' + label + ': invalid DATE-TIME parameters.'); return null; }
+    if (!validDateParts(y, mo, d) || h > 23 || mi > 59 || s > 59) { warnings.push('Could not read ' + label + '.'); return null; }
+    var naive = utcMillis(y, mo, d, h, mi, s);
     if (m[7]) {
-      return { kind: 'datetime', date: new Date(Date.UTC(y, mo - 1, d, h, mi, s)), timezone: 'UTC' };
+      var utcDate = new Date(naive);
+      if (!validInstant(utcDate)) { warnings.push('Could not read ' + label + '.'); return null; }
+      return { kind: 'datetime', date: utcDate, timezone: 'UTC' };
     }
 
     var tzid = param(prop, 'TZID');
     if (tzid) {
       var zone = resolveZone(tzid);
       if (zone) {
-        return { kind: 'datetime', date: core.zonedTimeToDate(y, mo, d, h, mi, zone, s), timezone: zone };
+        var wall = { year: y, month: mo, day: d, hour: h, minute: mi, second: s };
+        var found = [];
+        for (var probeHour = -36; probeHour <= 36; probeHour += 3) {
+          var probe = naive + probeHour * 3600000;
+          var sampled = core.zoneParts(new Date(probe), zone);
+          var offset = Math.round((utcMillis(sampled.year, sampled.month, sampled.day, sampled.hour, sampled.minute, sampled.second) - probe) / 60000);
+          var candidate = new Date(naive - offset * 60000);
+          if (validInstant(candidate) && zoneWallMatches(candidate, zone, wall) && !found.some(function (item) { return item.getTime() === candidate.getTime(); })) found.push(candidate);
+        }
+        found.sort(function (a, b) { return a.getTime() - b.getTime(); });
+        if (!found.length) { warnings.push('Could not read ' + label + ': nonexistent or out-of-range wall time.'); return null; }
+        if (found.length > 1) warnings.push('Ambiguous ' + label + ' was interpreted as the first occurrence per RFC 5545.');
+        return { kind: 'datetime', date: found[0], timezone: zone };
       }
       var off = offsets[unquote(tzid)];
       if (off != null) {
+        var fixedDate = new Date(naive - off * 60000);
+        if (!validInstant(fixedDate)) { warnings.push('Could not read ' + label + '.'); return null; }
         warnings.push('Unknown time zone "' + unquote(tzid) + '"; used its declared UTC offset.');
-        return { kind: 'datetime', date: new Date(Date.UTC(y, mo - 1, d, h, mi, s) - off * 60000), timezone: null };
+        return { kind: 'datetime', date: fixedDate, timezone: null };
       }
       warnings.push('Unknown time zone "' + unquote(tzid) + '"; treated the time as floating (your device zone).');
     }
-    /* Floating time means "local wall clock" per RFC 5545. */
-    return { kind: 'datetime', date: new Date(y, mo - 1, d, h, mi, s), timezone: null, floating: true };
+    /* Floating time means "local wall clock" per RFC 5545. Reject local rollover/gaps rather than normalizing them. */
+    var local = new Date(0);
+    local.setFullYear(y, mo - 1, d);
+    local.setHours(h, mi, s, 0);
+    if (!validInstant(local) || local.getFullYear() !== y || local.getMonth() + 1 !== mo || local.getDate() !== d || local.getHours() !== h || local.getMinutes() !== mi || local.getSeconds() !== s) {
+      warnings.push('Could not read ' + label + ': invalid local wall time.');
+      return null;
+    }
+    return { kind: 'datetime', date: local, timezone: null, floating: true };
   }
 
   /* ISO 8601 duration → minutes (may be fractional); null when unreadable. */
@@ -351,7 +396,7 @@
   }
 
   function addDaysToParts(parts, n) {
-    var d = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + n));
+    var d = new Date(utcMillis(parts.year, parts.month, parts.day + n, 0, 0, 0));
     return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
   }
 
@@ -382,7 +427,14 @@
     var start = parseDateProp(propNamed(comp, 'DTSTART'), offsets, warnings, 'DTSTART');
     if (!start) { warnings.push('Skipped an event with no readable DTSTART.'); return null; }
 
-    var end = parseDateProp(propNamed(comp, 'DTEND'), offsets, warnings, 'DTEND');
+    var endProp = propNamed(comp, 'DTEND');
+    var end = parseDateProp(endProp, offsets, warnings, 'DTEND');
+    if (end && (start.kind === 'date') !== (end.kind === 'date')) {
+      warnings.push('Could not read DTEND: DTSTART and DTEND value types do not match.');
+      end = null;
+    }
+    var durationProp = propNamed(comp, 'DURATION');
+    if (endProp && durationProp) warnings.push('Could not read DURATION: DTEND and DURATION cannot both be present.');
     var allDay = start.kind === 'date';
     var ev = {
       allDay: allDay,
@@ -425,8 +477,9 @@
         warnings.push('DTEND is not after DTSTART; kept as-is.');
       }
     } else {
-      var durProp = propNamed(comp, 'DURATION');
+      var durProp = durationProp;
       var mins = durProp ? parseDurationMinutes(durProp.value) : null;
+      if (durProp && mins == null) warnings.push('Could not read DURATION.');
       if (mins != null) {
         ev.end = allDay
           ? addDaysToParts(start.parts, Math.round(mins / 1440))

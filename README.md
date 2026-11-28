@@ -1,6 +1,6 @@
 # ICS Generator
 
-A dependency-free **iCalendar (.ics) generator that runs entirely in the browser** — built for static-site hosting. No server-side code, no build step, no API keys. The demo page's only third-party request is Cloudflare Web Analytics (cookie-free visit counting; event data never leaves the browser).
+A dependency-free **iCalendar (.ics) generator that runs in the browser** — built for static-site hosting. No server-side code, no build step, no API keys. The page has no event-data upload endpoint. If optional WebMCP agent tools are enabled, connected agents can read or change the calendar and an agent/model provider may receive tool results.
 
 - Generate `.ics` files with a few lines of plain JavaScript
 - Pick a **time zone** per event in the demo form — defaults to your device's zone, with `UTC` and every IANA zone available
@@ -10,7 +10,7 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 - Import the result into Google Calendar, Outlook, Apple Calendar, Thunderbird, etc.
 
 > **Authored by:** DeepSeek V4 Flash - High - Paseo/Pi/Opencode Go  
-> **Last updated:** `2026-10-04T18:11:35Z` (ISO 8601, UTC)
+> **Last updated:** `2026-11-09T22:49:48Z` (ISO 8601, UTC)
 >
 > **Maintenance rule:** every change that produces a branch to merge must bump
 > the `Last updated` timestamp above to the current UTC date and time (ISO 8601,
@@ -21,8 +21,8 @@ A dependency-free **iCalendar (.ics) generator that runs entirely in the browser
 A v2 of the site is in development and served from `/v2/`, so the stable
 version can keep running untouched at the site root. `/` remains v1; `/v2/` is
 the preview where new work lands until it is promoted. What `/v2/` adds over
-v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
-`v2/ics-parse.js`):
+v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, `v2/ics-parse.js`, and
+`v2/calendar-actions.js`):
 
 - **Event list** — edit events in place (the UID is kept stable across an
   edit), duplicate them with one click, and see them sorted by start date.
@@ -32,12 +32,38 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
   confirm dialogs. Escape only dismisses the toast (no undo); Ctrl/Cmd+Z
   triggers the undo only while the toast is visible and focus is not inside an
   editable control.
-- **Persistence** — events, the calendar name, the download filename, and the
-  VTIMEZONE preference are saved in the browser's localStorage, so events are
-  restored on reload. Saved data is treated as untrusted: a failed or
-  unreadable restore leaves the saved data untouched and pauses saving until
-  the visitor makes an explicit change to the event list (add, edit, remove,
-  clear, import, or samples — including clearing an empty list).
+- **Shared calendar actions** — `v2/calendar-actions.js` is a
+  zero-dependency browser/Node service exposing validated read, create, patch,
+  remove, ICS import/export, and calendar-option operations over the shared
+  `IcsGenerator.Calendar`. It uses stable opaque app IDs separate from ICS UIDs,
+  revision checks, explicit timezone/DST inputs, atomic writes, retry
+  idempotency, bounded pagination/export chunks, and a fail-closed host approval
+  callback for removals/replacements; destructive actions stay fail-closed until
+  a trusted host UI approves the exact operation and revision.
+- **Shared UI/action lifecycle** — `v2/app.js` creates the shared
+  service after restore; human add/edit/duplicate/remove/clear/sample/import/
+  undo and toolbar-setting changes use `actions.runHostMutation` to synchronize
+  revisions, rendering, status, and persistence. Edits transfer opaque IDs
+  without changing the ICS UID, stale edit drafts are retained, and newer tool
+  commits dismiss older Undo snapshots. An optional
+  `IcsWebMcp.connect({actions, host})` seam is invoked
+  after initialization; browser support is feature-detected.
+- **Imperative WebMCP adapter** — `v2/webmcp.js` feature-detects
+  only `document.modelContext`, registers exactly nine strict-schema tools, and
+  cleans registrations up on disable, disconnect, or page lifecycle changes.
+  Access starts off. The panel explains agent/provider data sharing. Remove and
+  replace show bounded event previews and require a trusted user confirmation
+  tied to the reviewed revision; approval expires and can be cancelled. Agent
+  removals/replacements expose a safe Undo. Mock API tests cover registration,
+  discovery, lifecycle, errors, cancellation, and privacy. Native discovery and
+  execution were verified in Chrome for Testing 153.0.8010.12; unsupported
+  Chrome 138 retains the normal calendar UI. See `v2/WEBMCP-PLAN.md` for results.
+- **Persistence** — events, opaque app IDs, calendar name, download filename,
+  and VTIMEZONE preference are saved in the browser's localStorage, so identity
+  and state survive reloads. Saved data is treated as untrusted: an unreadable
+  or partly invalid restore leaves it untouched and pauses saving until the
+  visitor explicitly changes the event list (add, edit, remove, clear, import,
+  or samples — including clearing an empty list).
 - **Form** — inline per-field validation with focus moved to the first invalid
   field; a weekly day-of-week picker plus occurrence-count and end-date
   recurrence ends; rules the form cannot represent exactly are preserved on
@@ -62,15 +88,26 @@ v1 (each point is verifiable in `v2/app.js`, `v2/ics.js`, and
   controls still live on that panel), and an invite-style card at the top of
   the list panel summarizing the next event (the earliest one).
 
-The v2 libraries ship with the repo's zero-dependency Node test suite: 108
-passing tests covering the generator (option validation, escaping and folding,
-time-zone conversion, VTIMEZONE emission, `TRANSP`/`PRIORITY`, `updateEvent`)
-and the parser (round trips, warnings, and zone fallbacks). Run it from the
-repo root:
+The v2 libraries, shared actions, and app/adapter integration ship with the
+repo's zero-dependency Node test suite: **192 passing tests** covering
+generator/parser behavior plus validated calendar actions (atomic batches,
+duplicate UIDs, stable IDs, stale revisions, retries, strict dates and DST
+folds/gaps, advanced patch preservation, import limits/warnings, cancellation,
+host failures, and bounded ICS export).
+Run it from the repo root:
 
 ```bash
 node v2/tests/run.js
 ```
+
+### Using v2 with agents
+
+See **[the WebMCP usage and testing guide](v2/WEBMCP.md)** for tool contracts,
+privacy/approval behavior, browser setup, native agent-browser and Chrome DevTools
+MCP testing, and natural-language acceptance scenarios. Agent access is opt-in
+and starts off on every load. The automated Node integration harness uses a mock
+DOM/API; native browser evidence is recorded separately in
+[`v2/WEBMCP-PLAN.md`](v2/WEBMCP-PLAN.md).
 
 The Quick start, API reference, and remaining sections below describe the v1
 demo at the repo root unless marked otherwise.

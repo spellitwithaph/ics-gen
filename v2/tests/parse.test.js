@@ -488,3 +488,36 @@ test('a generated calendar round trips through the parser with fields intact', f
   assert.deep(holiday.start, { year: 2026, month: 12, day: 25 });
   assert.deep(holiday.end, { year: 2026, month: 12, day: 26 });
 });
+
+test('invalid ICS dates, times, and timezone gaps are unreadable instead of normalized', function () {
+  [
+    { start: '20260230T100000Z', label: 'February 30' },
+    { start: '20260228T246000Z', label: 'hour overflow' },
+    { start: '20260229', label: 'invalid leap date', date: true }
+  ].forEach(function (fixture) {
+    var line = 'DTSTART' + (fixture.date ? ';VALUE=DATE' : '') + ':' + fixture.start;
+    var result = parse(ics(['BEGIN:VCALENDAR', 'BEGIN:VEVENT', line, 'SUMMARY:' + fixture.label, 'END:VEVENT', 'END:VCALENDAR']));
+    assert.eq(result.events.length, 0);
+    assert.ok(result.warnings.some(function (warning) { return warning.indexOf('Could not read DTSTART') === 0; }));
+  });
+  var gap = parse(ics(['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'DTSTART;TZID=America/New_York:20260308T023000', 'SUMMARY:Gap', 'END:VEVENT', 'END:VCALENDAR']));
+  assert.eq(gap.events.length, 0);
+  assert.ok(gap.warnings.some(function (warning) { return warning.indexOf('Could not read DTSTART') === 0; }));
+});
+
+test('ambiguous TZID wall times use the first RFC 5545 occurrence and report the fold', function () {
+  var result = parse(ics(['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'DTSTART;TZID=America/New_York:20261101T013000', 'SUMMARY:Fold', 'END:VEVENT', 'END:VCALENDAR']));
+  assert.eq(result.events.length, 1);
+  assert.eq(result.events[0].start.toISOString(), '2026-11-01T05:30:00.000Z');
+  assert.ok(result.warnings.some(function (warning) { return warning.indexOf('Ambiguous DTSTART') === 0; }));
+});
+
+test('years below 0100 parse without Date.UTC remapping and preserve padded output', function () {
+  var result = parse(ics(['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'DTSTART;VALUE=DATE:00010102', 'DTEND;VALUE=DATE:00010103', 'SUMMARY:Year one', 'END:VEVENT', 'BEGIN:VEVENT', 'DTSTART:00010102T100000Z', 'SUMMARY:Timed year one', 'END:VEVENT', 'END:VCALENDAR']));
+  assert.eq(result.events.length, 2);
+  assert.deep(result.events[0].start, { year: 1, month: 1, day: 2 });
+  assert.eq(result.events[1].start.toISOString(), '0001-01-02T10:00:00.000Z');
+  var generated = new ICS.Calendar();
+  generated.addEvent({ title: 'Padded', start: result.events[0].start });
+  assert.includes(generated.toString(), 'DTSTART;VALUE=DATE:00010102');
+});
